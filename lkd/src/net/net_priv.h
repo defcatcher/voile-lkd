@@ -128,7 +128,7 @@ int net_peer_cred(lkd_fdobj *o, struct lx_ucred *u);
 int net_peer_is_family(lkd_fdobj *o);
 
 /* ---- Interfaces and NETLINK_ROUTE (ifaces.c) ------------------------------------------------- */
-int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret);   /* 1 when cmd is an interface ioctl */
+int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret, int compat); /* 1 when cmd is an interface ioctl */
 int net_nl_create(int type, int protocol, uint32_t lx_flags, lkd_fdobj **out);
 int64_t net_nl_send(lkd_fdobj *o, const uint8_t *buf, uint64_t len);
 uint32_t net_nl_name(struct net_sock *sk, uint8_t *out, int peer);

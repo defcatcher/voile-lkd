@@ -5,6 +5,7 @@
 #include <FEXCore/Utils/GuestBase.h>
 #include "DarwinSignalDelegator.h"
 #include "DarwinSyscallHandler.h"
+#include "ElfDefs.h"
 #include "ElfLoader.h"
 #include "Host.h"
 #include "LkdGlue.h"
@@ -177,6 +178,63 @@ uint64_t BuildInitialStack(uint64_t StackTop, const LoadedElf& Elf, const std::v
   const uint64_t Sp = Cur;
   uint64_t* P = static_cast<uint64_t*>(FEXCore::G2H(Cur));
   *P++ = Argv.size();
+  for (auto A : ArgPtrs) *P++ = A;
+  *P++ = 0;
+  for (auto E : EnvPtrs) *P++ = E;
+  *P++ = 0;
+  for (size_t I = 0; I < NAux; ++I) {
+    *P++ = Auxv[I][0];
+    *P++ = Auxv[I][1];
+  }
+  return Sp;
+}
+
+// Builds the 32-bit initial stack (words of 4 bytes) below 4 GiB: argc/argv/envp/auxv, strings in 32-bit addresses.
+// No AT_SYSINFO / AT_SYSINFO_EHDR: without them glibc uses int $0x80.
+uint64_t BuildInitialStack32(uint64_t StackTop, const LoadedElf& Elf, const std::vector<std::string>& Argv, const std::vector<std::string>& Envp,
+                             uint64_t HwCap) {
+  using namespace Linux;
+  uint64_t Cur = StackTop;
+  Cur -= 4; // end marker
+  memset(FEXCore::G2H(Cur), 0, 4);
+  const uint64_t ExecFn = PushString(Cur, Elf.Path);
+  std::vector<uint32_t> EnvPtrs, ArgPtrs;
+  for (auto It = Envp.rbegin(); It != Envp.rend(); ++It) EnvPtrs.insert(EnvPtrs.begin(), static_cast<uint32_t>(PushString(Cur, *It)));
+  for (auto It = Argv.rbegin(); It != Argv.rend(); ++It) ArgPtrs.insert(ArgPtrs.begin(), static_cast<uint32_t>(PushString(Cur, *It)));
+  const uint32_t Platform = static_cast<uint32_t>(PushString(Cur, "i686"));
+  Cur &= ~15ULL;
+  Cur -= 16;
+  const uint32_t Random = static_cast<uint32_t>(Cur);
+  if (getentropy(FEXCore::G2H(Cur), 16) != 0) memset(FEXCore::G2H(Cur), 0x5a, 16);
+
+  const uint32_t Auxv[][2] = {
+    {AT_PHDR_, static_cast<uint32_t>(Elf.PhdrAddr)},
+    {AT_PHENT_, Elf.PhEnt},
+    {AT_PHNUM_, Elf.PhNum},
+    {AT_PAGESZ_, static_cast<uint32_t>(GuestMemory::PageSize)},
+    {AT_BASE_, 0},
+    {AT_FLAGS_, 0},
+    {AT_ENTRY_, static_cast<uint32_t>(Elf.Entry)},
+    {AT_UID_, static_cast<uint32_t>(getuid())},
+    {AT_EUID_, static_cast<uint32_t>(geteuid())},
+    {AT_GID_, static_cast<uint32_t>(getgid())},
+    {AT_EGID_, static_cast<uint32_t>(getegid())},
+    {AT_PLATFORM_, Platform},
+    {AT_HWCAP_, static_cast<uint32_t>(HwCap)},
+    {AT_CLKTCK_, 100},
+    {AT_SECURE_, 0},
+    {AT_RANDOM_, Random},
+    {AT_HWCAP2_, 0},
+    {AT_EXECFN_, static_cast<uint32_t>(ExecFn)},
+    {AT_NULL_, 0},
+  };
+  const size_t NAux = sizeof(Auxv) / sizeof(Auxv[0]);
+  const size_t Words = 1 + Argv.size() + 1 + Envp.size() + 1 + NAux * 2;
+  Cur -= Words * 4;
+  Cur &= ~15ULL;
+  const uint64_t Sp = Cur;
+  uint32_t* P = static_cast<uint32_t*>(FEXCore::G2H(Cur));
+  *P++ = static_cast<uint32_t>(Argv.size());
   for (auto A : ArgPtrs) *P++ = A;
   *P++ = 0;
   for (auto E : EnvPtrs) *P++ = E;
@@ -412,12 +470,17 @@ int main(int argc, char** argv) {
   }
 
   // ---- guest address space ----
+  const bool Want32 = ReadElfClass(A.ElfPath) == ELFCLASS32;
   if (const char* GB = getenv("FEXDARWIN_GUEST_BASE"); GB && *GB) {
     FEXCore::GuestBase = strtoull(GB, nullptr, 0);
   }
   if (FEXCore::GuestBase) {
     WindowBase = 0x10000;
     WindowSize = 0x7000'0000'0000ULL - WindowBase;
+  } else if (Want32) {
+    // A 32-bit image and its stack live below 4 GiB.
+    WindowBase = 0x10000;
+    WindowSize = 0x1'0000'0000ULL - WindowBase;
   }
   std::string Err;
   if (!G->Mem.Reserve(WindowBase, WindowSize, &Err)) {
@@ -440,7 +503,7 @@ int main(int argc, char** argv) {
   // ---- load the program ----
   LoadedElf Elf;
   ElfLoadOptions LoadOpt;
-  LoadOpt.DynBase = DynBase;
+  LoadOpt.DynBase = Want32 ? 0x5655'5000ULL : DynBase;
   LoadOpt.Verbose = Opt.Trace;
   if (!LoadElf(A.ElfPath, G->Mem, LoadOpt, &Elf, &Err)) {
     fprintf(stderr, "[fexdarwin] %s: %s\n", A.ElfPath.c_str(), Err.c_str());
@@ -449,7 +512,7 @@ int main(int argc, char** argv) {
 
   // brk heap starts after the image, mmap(NULL) allocates top-down below the stack
   G->Mem.SetupBrk(Elf.HighAddr, BrkMaxBytes);
-  G->StackTop = WindowBase + WindowSize;
+  G->StackTop = Elf.Is32 ? 0xfff0'0000ULL : WindowBase + WindowSize;
   G->StackSize = StackBytes;
   const uint64_t StackLow = G->StackTop - StackBytes;
   G->Mem.SetMmapTop(StackLow - (1ULL << 20));
@@ -466,10 +529,12 @@ int main(int argc, char** argv) {
     for (char** E = environ; E && *E; ++E) Envp.push_back(*E);
   }
   const uint64_t HwCap = G->CTX->RunCPUIDFunction(1, 0).edx;
-  const uint64_t Sp = BuildInitialStack(G->StackTop, Elf, A.GuestArgv, Envp, HwCap);
+  const uint64_t Sp = Elf.Is32 ? BuildInitialStack32(G->StackTop, Elf, A.GuestArgv, Envp, HwCap)
+                               : BuildInitialStack(G->StackTop, Elf, A.GuestArgv, Envp, HwCap);
 
   GuestThread* Main = CreateGuestThread(nullptr);
   if (!Main) { fprintf(stderr, "[fexdarwin] no host memory for the first guest thread\n"); return 70; }
+  Main->Is32Bit = Elf.Is32;
   Main->StartRip = Elf.Entry;
   Main->StartRsp = Sp;
   Main->StartRax = 0;

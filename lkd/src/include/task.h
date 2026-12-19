@@ -66,6 +66,7 @@ struct lkd_proc {
     struct lkd_creds cred;         /* [lock] simplification: per process, not per thread */
     struct lx_rlimit rlimits[LX_RLIM_NLIMITS]; /* [lock] */
     uint32_t personality;          /* [lock] */
+    _Atomic uint8_t is_32bit;      /* ELFCLASS32 image last exec'd: allocations stay below 4 GiB */
     uint8_t dumpable;              /* [lock] 0, 1, 2 as PR_SET_DUMPABLE */
     uint8_t no_new_privs;
     uint8_t child_subreaper;
@@ -82,6 +83,11 @@ struct lkd_proc {
     uint32_t exit_code;            /* [lock] wait status once the process is a zombie */
     uint8_t exiting;
 };
+
+static inline int lkd_proc_is_32bit(const struct lkd_proc *p)
+{
+    return p && atomic_load_explicit(&p->is_32bit, memory_order_relaxed) != 0;
+}
 
 /* Memory layout facts the engine reports after exec (for /proc/<pid>/stat, auxv, maps). */
 struct lkd_proc_layout {
@@ -117,6 +123,7 @@ struct lkd_task {
     uint64_t clear_child_tid;      /* guest address (set_tid_address, CLONE_CHILD_CLEARTID) */
     uint64_t robust_list_head;     /* guest address, 0 if unset */
     uint64_t robust_list_len;
+    uint8_t robust_list_compat;    /* the list was set through int $0x80: 4-byte pointers */
     uint64_t start_fs_base;        /* initial TLS bases for spawn; the engine's registers are authoritative */
     uint64_t start_gs_base;
     int32_t exit_signal_to_parent; /* clone low byte, for the thread-group leader */
@@ -131,6 +138,9 @@ struct lkd_task {
      * lkd_syscall raises SIGSYS instead. Not inherited by clone or fork, cleared by exec. */
     int sud_on;
     uint64_t sud_offset, sud_len, sud_selector;
+    /* Set around an int $0x80 call (lkd_syscall_int80): ia32 ABI, addresses stay below 4 GiB. */
+    int ia32_call;
+    int int80_done;   /* the syscall-entry stop of the int $0x80 call in flight was already made */
 
     /* Blocking support (core, src/core/block.c). */
     int wake_rd, wake_wr;          /* wake pipe; created by lkd_task_alloc, nonblocking, CLOEXEC */

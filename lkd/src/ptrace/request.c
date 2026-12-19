@@ -13,6 +13,7 @@
  */
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "mm.h"
 #include "pt_priv.h"
 
@@ -20,6 +21,8 @@
 #define USER_STRUCT_BYTES LX_PTRACE_USER_STRUCT_BYTES
 #define DEBUGREG0_OFF 848u
 #define IO_BITMAP_BYTES 8192u
+#define NT_386_TLS_ 0x200u
+#define AUDIT_ARCH_I386_ 0x40000003u
 
 /* ---- helpers -------------------------------------------------------------------------------------- */
 
@@ -140,108 +143,146 @@ struct snap {
     uint8_t *xs;
 };
 
-static int64_t regset_get(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov, int fixed_len)
+/* ptrace_regset() takes its view from the TRACEE: task_user_regset_view() is i386 when it runs 32-bit
+ * code. */
+static int tracee_is_32(const struct pt_slot *s) { return s->regs_ok && (s->regs.cs & 0xffff) == 0x23; }
+
+/* The iovec is the TRACER's: struct compat_iovec through int $0x80. */
+static int64_t iov_read(uint64_t uiov, int compat, uint64_t *base, uint64_t *len)
 {
-    (void)fixed_len;
-    int i = check_attach(t, pid, 0);
-    if (i < 0) return i;
-    pt_unlock();
-    struct lx_iovec iov;
-    int64_t e = ur(uiov, &iov, sizeof iov);
-    if (e) return e;
-    size_t elem = 8, full;
-    switch (nt) {
-    case LX_NT_PRSTATUS: full = LX_PTRACE_USER_REGS_BYTES; break;
-    case LX_NT_PRFPREG: full = LX_PTRACE_FPREGS_BYTES; break;
-    case LX_NT_X86_XSTATE: full = 0; break; /* decided under the lock below */
-    case LX_NT_X86_IO_BITMAP: full = IO_BITMAP_BYTES; break;
-    default: return -LX_EINVAL; /* no such regset in the x86-64 view (NT_PRXFPREG is 32-bit only) */
+    if (compat) {
+        struct lkd_ia32_iovec v;
+        if (lkd_user_read(uiov, &v, sizeof v)) return -LX_EFAULT;
+        *base = v.iov_base;
+        *len = v.iov_len;
+    } else {
+        struct lx_iovec v;
+        if (lkd_user_read(uiov, &v, sizeof v)) return -LX_EFAULT;
+        *base = v.iov_base;
+        *len = v.iov_len;
     }
-    if (iov.iov_len % elem) return -LX_EINVAL;
-    uint8_t *buf = malloc(PT_XS_MAX);
+    return 0;
+}
+
+static int64_t iov_put_len(uint64_t uiov, int compat, uint64_t len)
+{
+    if (compat) { uint32_t l = (uint32_t)len; return uw(uiov + 4, &l, 4); }
+    return uw(uiov + 8, &len, 8);
+}
+
+/* find_regset() in the view: the element size and the whole size, 0 if the view has no such set. */
+static size_t regset_shape(const struct pt_slot *s, uint64_t nt, size_t *full)
+{
+    int v32 = tracee_is_32(s);
+    switch (nt) {
+    case LX_NT_PRSTATUS: *full = v32 ? PT32_REGS_WORDS * 4 : LX_PTRACE_USER_REGS_BYTES; return v32 ? 4 : 8;
+    case LX_NT_PRFPREG: *full = v32 ? PT32_I387_BYTES : LX_PTRACE_FPREGS_BYTES; return v32 ? 4 : 8;
+    case LX_NT_X86_XSTATE: *full = s->xs_ok ? s->xs_len : 0; return 8;
+    case LX_NT_X86_IO_BITMAP: *full = IO_BITMAP_BYTES; return v32 ? 4 : 8;
+    case LX_NT_PRXFPREG: *full = LX_PTRACE_FPREGS_BYTES; return v32 ? 4 : 0;
+    case NT_386_TLS_: *full = PT_TLS_ENTRIES * sizeof(struct lx_user_desc); return v32 ? sizeof(struct lx_user_desc) : 0;
+    default: return 0;
+    }
+}
+
+/* xfpregs_set(): the whole 512-byte image; reserved MXCSR bits are masked off. Lock held. */
+static void fx_store(struct pt_slot *s, uint8_t *buf)
+{
+    uint32_t mx;
+    memcpy(&mx, buf + 24, 4);
+    mx &= pt_mxcsr_mask(s->fx);
+    memcpy(buf + 24, &mx, 4);
+    memcpy(s->fx, buf, 512);
+    if (s->xs_ok) memcpy(s->xs, buf, 464); /* keep the software-reserved bytes at 464 */
+    s->fx_dirty = 1;
+}
+
+static int64_t regset_get(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov, int compat)
+{
+    uint64_t base = 0, iov_len = 0;
+    int64_t e = iov_read(uiov, compat, &base, &iov_len);
+    if (e) return e;
+    uint8_t *buf = malloc(IO_BITMAP_BYTES);
     if (!buf) return -LX_ENOMEM;
-    uint64_t len = 0;
     int64_t r = 0;
-    i = check_attach(t, pid, 0);
+    int i = check_attach(t, pid, 0);
     if (i < 0) { free(buf); return i; }
     struct pt_slot *s = pt_slot_at(i);
-    if (nt == LX_NT_X86_XSTATE) full = s->xs_ok ? s->xs_len : 0;
-    len = iov.iov_len < full ? iov.iov_len : full;
+    size_t full = 0, elem = regset_shape(s, nt, &full);
+    if (!elem || iov_len % elem) { pt_unlock(); free(buf); return -LX_EINVAL; }
+    uint64_t len = iov_len < full ? iov_len : full;
+    int v32 = tracee_is_32(s);
     if (nt == LX_NT_PRSTATUS) {
         if (len && !s->regs_ok) r = -LX_EIO;
+        else if (v32) { uint32_t w[PT32_REGS_WORDS]; pt32_get_gpregs(s, w); memcpy(buf, w, sizeof w); }
         else { uint64_t w[USER_REGS_WORDS]; words_of(&s->regs, w); memcpy(buf, w, sizeof w); }
-    } else if (nt == LX_NT_PRFPREG) {
-        if (len && !s->fx_ok) r = -LX_EIO; else memcpy(buf, s->fx, 512);
+    } else if (nt == LX_NT_PRFPREG || nt == LX_NT_PRXFPREG) {
+        if (len && !s->fx_ok) r = -LX_EIO;
+        else if (v32 && nt == LX_NT_PRFPREG) pt32_get_i387(s, buf);
+        else memcpy(buf, s->fx, 512);
     } else if (nt == LX_NT_X86_XSTATE) {
-        if (len == 0 && !s->xs_ok) r = iov.iov_len ? -LX_ENODEV : 0;
+        if (len == 0 && !s->xs_ok) r = iov_len ? -LX_ENODEV : 0;
         else if (len) memcpy(buf, s->xs, len);
+    } else if (nt == NT_386_TLS_) {
+        if (len && !s->tls_ok) r = -LX_EIO; else memcpy(buf, s->tls, sizeof s->tls);
     } else { /* NT_386_IOPERM: ioperm_get() without a bitmap */
         if (len) r = -LX_ENXIO;
     }
     pt_unlock();
-    if (!r && len) r = uw(iov.iov_base, buf, len);
+    if (!r && len) r = uw(base, buf, len);
     free(buf);
     if (r) return r;
-    iov.iov_len = len;
-    return uw(uiov + 8, &iov.iov_len, 8);
+    return iov_put_len(uiov, compat, len);
 }
 
-static int64_t regset_set(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov)
+static int64_t regset_set(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov, int compat)
 {
+    uint64_t base = 0, iov_len = 0;
+    int64_t e = iov_read(uiov, compat, &base, &iov_len);
+    if (e) return e;
     int i = check_attach(t, pid, 0);
     if (i < 0) return i;
-    pt_unlock();
-    struct lx_iovec iov;
-    int64_t e = ur(uiov, &iov, sizeof iov);
-    if (e) return e;
-    size_t full;
-    switch (nt) {
-    case LX_NT_PRSTATUS: full = LX_PTRACE_USER_REGS_BYTES; break;
-    case LX_NT_PRFPREG: full = LX_PTRACE_FPREGS_BYTES; break;
-    case LX_NT_X86_XSTATE: full = 0; break;
-    case LX_NT_X86_IO_BITMAP: full = IO_BITMAP_BYTES; break;
-    default: return -LX_EINVAL;
-    }
-    if (iov.iov_len % 8) return -LX_EINVAL;
-    if (nt == LX_NT_X86_IO_BITMAP) return -LX_EOPNOTSUPP; /* no ->set: copy_regset_from_user() */
-    uint8_t *buf = malloc(PT_XS_MAX);
-    if (!buf) return -LX_ENOMEM;
-    i = check_attach(t, pid, 0);
-    if (i < 0) { free(buf); return i; }
     struct pt_slot *s = pt_slot_at(i);
-    if (nt == LX_NT_X86_XSTATE) full = s->xs_ok ? s->xs_len : 0;
-    uint64_t len = iov.iov_len < full ? iov.iov_len : full;
+    size_t full = 0, elem = regset_shape(s, nt, &full);
     uint32_t xs_len = s->xs_len;
     pt_unlock();
+    if (!elem || iov_len % elem) return -LX_EINVAL;
+    if (nt == LX_NT_X86_IO_BITMAP) return -LX_EOPNOTSUPP; /* no ->set: copy_regset_from_user() */
+    uint64_t len = iov_len < full ? iov_len : full;
     if (len > PT_XS_MAX) len = PT_XS_MAX;
-    if (len && (e = ur(iov.iov_base, buf, len))) { free(buf); return e; }
+    uint8_t *buf = malloc(PT_XS_MAX);
+    if (!buf) return -LX_ENOMEM;
+    if (len && (e = ur(base, buf, len))) { free(buf); return e; }
     int64_t r = 0;
     i = check_attach(t, pid, 0);
     if (i < 0) { free(buf); return i; }
     s = pt_slot_at(i);
+    int v32 = tracee_is_32(s);
     if (nt == LX_NT_PRSTATUS) {
         if (len) {
             if (!s->regs_ok) r = -LX_EIO;
-            else {
+            else if (v32) {
+                uint32_t w[PT32_REGS_WORDS];
+                memcpy(w, buf, len);
+                r = pt32_set_gpregs(s, w, (unsigned)(len / 4));
+            } else {
                 uint64_t w[USER_REGS_WORDS];
                 memcpy(w, buf, len);
                 r = words_set(&s->regs, w, (unsigned)(len / 8));
                 s->regs_dirty = 1; /* words before an error were applied, like genregs_set() */
             }
         }
-    } else if (nt == LX_NT_PRFPREG) {
-        /* xfpregs_set(): the whole 512-byte image or EINVAL; reserved MXCSR bits are masked off */
+    } else if (nt == LX_NT_PRFPREG && v32) { /* fpregs_set(): the whole environment only */
+        if (len != PT32_I387_BYTES) r = -LX_EINVAL;
+        else if (!s->fx_ok) r = -LX_EIO;
+        else pt32_set_i387(s, buf);
+    } else if (nt == LX_NT_PRFPREG || nt == LX_NT_PRXFPREG) {
         if (len != 512) r = -LX_EINVAL;
         else if (!s->fx_ok) r = -LX_EIO;
-        else {
-            uint32_t mx;
-            memcpy(&mx, buf + 24, 4);
-            mx &= pt_mxcsr_mask(s->fx);
-            memcpy(buf + 24, &mx, 4);
-            memcpy(s->fx, buf, 512);
-            if (s->xs_ok) memcpy(s->xs, buf, 464); /* keep the software-reserved bytes at 464 */
-            s->fx_dirty = 1;
-        }
+        else fx_store(s, buf);
+    } else if (nt == NT_386_TLS_) {
+        if (!s->tls_ok) r = -LX_EIO;
+        else r = pt_set_tls_regset(s, (const struct lx_user_desc *)buf, (unsigned)(len / sizeof(struct lx_user_desc)));
     } else { /* NT_X86_XSTATE */
         if (!s->xs_ok) r = -LX_ENODEV;
         else if (len != xs_len || len != s->xs_len) r = -LX_EFAULT; /* xstateregs_set(): whole buffer only */
@@ -257,8 +298,7 @@ static int64_t regset_set(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov)
     pt_unlock();
     free(buf);
     if (r) return r;
-    iov.iov_len = len;
-    return uw(uiov + 8, &iov.iov_len, 8);
+    return iov_put_len(uiov, compat, len);
 }
 
 /* ---- the rest of the requests ----------------------------------------------------------------------- */
@@ -311,7 +351,7 @@ static int64_t do_detach(lkd_task *t, int32_t pid, uint64_t data)
     return 0;
 }
 
-static int64_t do_peekpoke(lkd_task *t, int32_t pid, int64_t req, uint64_t addr, uint64_t data)
+static int64_t do_peekpoke(lkd_task *t, int32_t pid, int64_t req, uint64_t addr, uint64_t data, size_t width)
 {
     int i = check_attach(t, pid, 0);
     if (i < 0) return i;
@@ -319,12 +359,12 @@ static int64_t do_peekpoke(lkd_task *t, int32_t pid, int64_t req, uint64_t addr,
     pt_unlock();
     if (req == LX_PTRACE_PEEKTEXT || req == LX_PTRACE_PEEKDATA) {
         uint64_t w = 0;
-        int64_t n = lkd_mm_remote_read(tgid, addr, &w, 8);
-        if (n != 8) return -LX_EIO;
-        return uw(data, &w, 8);
+        int64_t n = lkd_mm_remote_read(tgid, addr, &w, width);
+        if (n != (int64_t)width) return -LX_EIO;
+        return uw(data, &w, width);
     }
-    int64_t n = lkd_mm_remote_write(tgid, addr, &data, 8);
-    return n == 8 ? 0 : -LX_EIO;
+    int64_t n = lkd_mm_remote_write(tgid, addr, &data, width);
+    return n == (int64_t)width ? 0 : -LX_EIO;
 }
 
 static int64_t do_peekuser(lkd_task *t, int32_t pid, uint64_t addr, uint64_t data)
@@ -391,8 +431,6 @@ static int64_t do_getregs(lkd_task *t, int32_t pid, uint64_t data, int set)
 
 static int64_t do_fpregs(lkd_task *t, int32_t pid, uint64_t data, int set)
 {
-    uint64_t iov[2] = { data, 512 };
-    (void)iov;
     int i = check_attach(t, pid, 0);
     if (i < 0) return i;
     struct pt_slot *s = pt_slot_at(i);
@@ -408,14 +446,7 @@ static int64_t do_fpregs(lkd_task *t, int32_t pid, uint64_t data, int set)
     if (e) return e;
     i = check_attach(t, pid, 0);
     if (i < 0) return i;
-    s = pt_slot_at(i);
-    uint32_t mx;
-    memcpy(&mx, buf + 24, 4);
-    mx &= pt_mxcsr_mask(s->fx);
-    memcpy(buf + 24, &mx, 4);
-    memcpy(s->fx, buf, 512);
-    if (s->xs_ok) memcpy(s->xs, buf, 464);
-    s->fx_dirty = 1;
+    fx_store(pt_slot_at(i), buf);
     pt_unlock();
     return 0;
 }
@@ -448,7 +479,7 @@ static int64_t do_syscall_info(lkd_task *t, int32_t pid, uint64_t user_size, uin
     struct lx_ptrace_syscall_info info;
     memset(&info, 0, sizeof info);
     info.op = LX_PTRACE_SYSCALL_INFO_NONE;
-    info.arch = LX_AUDIT_ARCH_X86_64;
+    info.arch = s->compat ? AUDIT_ARCH_I386_ : LX_AUDIT_ARCH_X86_64; /* syscall_get_arch() */
     info.instruction_pointer = s->regs.rip;
     info.stack_pointer = s->regs.rsp;
     uint64_t actual = offsetof(struct lx_ptrace_syscall_info, u);
@@ -456,13 +487,18 @@ static int64_t do_syscall_info(lkd_task *t, int32_t pid, uint64_t user_size, uin
     if (s->si_valid && s->si.si_code == (LX_SIGTRAP | 0x80)) {
         if (s->msg == 1) {
             info.op = LX_PTRACE_SYSCALL_INFO_ENTRY;
-            info.u.entry.nr = s->regs.orig_rax;
-            info.u.entry.args[0] = s->regs.rdi; info.u.entry.args[1] = s->regs.rsi;
-            info.u.entry.args[2] = s->regs.rdx; info.u.entry.args[3] = s->regs.r10;
-            info.u.entry.args[4] = s->regs.r8; info.u.entry.args[5] = s->regs.r9;
+            info.u.entry.nr = (uint64_t)(int64_t)(int32_t)s->regs.orig_rax; /* syscall_get_nr() is an int */
+            if (s->compat) { /* syscall_get_arguments() of an ia32 call */
+                const uint64_t a[6] = { s->regs.rbx, s->regs.rcx, s->regs.rdx, s->regs.rsi, s->regs.rdi, s->regs.rbp };
+                for (int k = 0; k < 6; k++) info.u.entry.args[k] = (uint32_t)a[k];
+            } else {
+                info.u.entry.args[0] = s->regs.rdi; info.u.entry.args[1] = s->regs.rsi;
+                info.u.entry.args[2] = s->regs.rdx; info.u.entry.args[3] = s->regs.r10;
+                info.u.entry.args[4] = s->regs.r8; info.u.entry.args[5] = s->regs.r9;
+            }
             actual = offsetof(struct lx_ptrace_syscall_info, u) + 8 + 48;
         } else if (s->msg == 2) {
-            int64_t rax = (int64_t)s->regs.rax;
+            int64_t rax = s->compat ? (int64_t)(int32_t)s->regs.rax : (int64_t)s->regs.rax;
             int is_err = rax >= -(int64_t)LX_MAX_ERRNO && rax <= -1;
             info.op = LX_PTRACE_SYSCALL_INFO_EXIT;
             info.u.exit.rval = rax;
@@ -562,6 +598,101 @@ static int64_t do_geteventmsg(lkd_task *t, int32_t pid, uint64_t data)
     return uw(data, &m, 8);
 }
 
+static int64_t do_thread_area(lkd_task *t, int32_t pid, uint64_t addr, uint64_t data, int set)
+{
+    int idx = (int)addr;
+    if (idx < 0) return -LX_EIO;
+    struct lx_user_desc d;
+    if (set && lkd_user_read(data, &d, sizeof d)) return -LX_EFAULT;
+    int i = check_attach(t, pid, 0);
+    if (i < 0) return i;
+    struct pt_slot *s = pt_slot_at(i);
+    int64_t r = -LX_EIO;
+    if (s->tls_ok) r = set ? pt_set_thread_area(s, idx, &d) : pt_get_thread_area(s, idx, &d);
+    else lkd_log_once("ptrace: thread area: the engine does not report the TLS entries (EIO)");
+    pt_unlock();
+    if (r || set) return r;
+    return uw(data, &d, sizeof d);
+}
+
+/* compat_sys_ptrace: ia32_arch_ptrace() and compat_ptrace_request(). Returns 1 with *ret set when the
+ * request has a 32-bit form of its own; 0 for those ptrace_request() handles the same way. addr and data
+ * are the zero-extended 32-bit words. */
+static int compat_request(lkd_task *t, int64_t req, int32_t pid, uint64_t addr, uint64_t data, int64_t *ret)
+{
+    int i;
+    struct pt_slot *s;
+    switch (req) {
+    case LX_PTRACE_PEEKTEXT: case LX_PTRACE_PEEKDATA: case LX_PTRACE_POKETEXT: case LX_PTRACE_POKEDATA:
+        *ret = do_peekpoke(t, pid, req, addr, data, 4);
+        return 1;
+    case LX_PTRACE_PEEKUSER: case LX_PTRACE_POKEUSER: {
+        uint32_t v = 0;
+        int64_t r;
+        if ((i = check_attach(t, pid, 0)) < 0) { *ret = i; return 1; }
+        s = pt_slot_at(i);
+        if (!s->regs_ok) r = -LX_EIO;
+        else if (req == LX_PTRACE_PEEKUSER) r = pt32_peekuser(s, (uint32_t)addr, &v);
+        else r = pt32_pokeuser(s, (uint32_t)addr, (uint32_t)data);
+        pt_unlock();
+        if (!r && req == LX_PTRACE_PEEKUSER) r = uw(data, &v, 4);
+        *ret = r;
+        return 1;
+    }
+    case LX_PTRACE_GETREGS: case LX_PTRACE_SETREGS: case LX_PTRACE_GETFPREGS: case LX_PTRACE_SETFPREGS: {
+        int fp = req == LX_PTRACE_GETFPREGS || req == LX_PTRACE_SETFPREGS;
+        int set = req == LX_PTRACE_SETREGS || req == LX_PTRACE_SETFPREGS;
+        uint8_t buf[PT32_I387_BYTES];
+        size_t n = fp ? PT32_I387_BYTES : PT32_REGS_WORDS * 4;
+        int64_t r = 0;
+        if (set && ur(data, buf, n)) { *ret = -LX_EFAULT; return 1; }
+        if ((i = check_attach(t, pid, 0)) < 0) { *ret = i; return 1; }
+        s = pt_slot_at(i);
+        if (fp ? !s->fx_ok : !s->regs_ok) r = -LX_EIO;
+        else if (fp && set) pt32_set_i387(s, buf);
+        else if (fp) pt32_get_i387(s, buf);
+        else if (set) { uint32_t w[PT32_REGS_WORDS]; memcpy(w, buf, sizeof w); r = pt32_set_gpregs(s, w, PT32_REGS_WORDS); }
+        else { uint32_t w[PT32_REGS_WORDS]; pt32_get_gpregs(s, w); memcpy(buf, w, sizeof w); }
+        pt_unlock();
+        if (!r && !set) r = uw(data, buf, n);
+        *ret = r;
+        return 1;
+    }
+    case LX_PTRACE_GETFPXREGS: case LX_PTRACE_SETFPXREGS: /* struct user32_fxsr_struct: the FXSAVE image */
+        *ret = do_fpregs(t, pid, data, req == LX_PTRACE_SETFPXREGS);
+        return 1;
+    case LX_PTRACE_GETEVENTMSG: {
+        if ((i = check_attach(t, pid, 0)) < 0) { *ret = i; return 1; }
+        uint32_t m = (uint32_t)pt_slot_at(i)->msg;
+        pt_unlock();
+        *ret = uw(data, &m, 4);
+        return 1;
+    }
+    case LX_PTRACE_GETSIGINFO: case LX_PTRACE_SETSIGINFO: {
+        int set = req == LX_PTRACE_SETSIGINFO;
+        struct lkd_ia32_siginfo c;
+        struct lx_siginfo si;
+        if (set) {
+            if (ur(data, &c, sizeof c)) { *ret = -LX_EFAULT; return 1; }
+            pt_siginfo_from_ia32(&c, &si);
+        }
+        if ((i = check_attach(t, pid, 0)) < 0) { *ret = i; return 1; }
+        s = pt_slot_at(i);
+        if (!s->si_valid) { pt_unlock(); *ret = -LX_EINVAL; return 1; }
+        if (set) { s->si = si; s->si_dirty = 1; pt_unlock(); *ret = 0; return 1; }
+        si = s->si;
+        pt_unlock();
+        lkd_siginfo_to_ia32(&si, &c);
+        *ret = uw(data, &c, sizeof c);
+        return 1;
+    }
+    case LX_PTRACE_GETREGSET: *ret = regset_get(t, pid, addr, data, 1); return 1;
+    case LX_PTRACE_SETREGSET: *ret = regset_set(t, pid, addr, data, 1); return 1;
+    case LX_PTRACE_ARCH_PRCTL: *ret = -LX_EIO; return 1; /* 64-bit arch_ptrace() only */
+    default: return 0;
+    }
+}
+
 /* ---- the system call -------------------------------------------------------------------------------- */
 
 LKD_SYSCALL(ptrace)
@@ -589,9 +720,12 @@ LKD_SYSCALL(ptrace)
     int i = check_attach(t, pid, 0);
     if (i < 0) return i;
     pt_unlock();
+    int compat = rq->ia32_nr != 0;
+    int64_t cr;
+    if (compat && compat_request(t, req, pid, addr, data, &cr)) return cr;
     switch (req) {
     case LX_PTRACE_PEEKTEXT: case LX_PTRACE_PEEKDATA: case LX_PTRACE_POKETEXT: case LX_PTRACE_POKEDATA:
-        return do_peekpoke(t, pid, req, addr, data);
+        return do_peekpoke(t, pid, req, addr, data, 8);
     case LX_PTRACE_PEEKUSER: return do_peekuser(t, pid, addr, data);
     case LX_PTRACE_POKEUSER: return do_pokeuser(t, pid, addr, data);
     case LX_PTRACE_CONT: case LX_PTRACE_SYSCALL: case LX_PTRACE_SINGLESTEP: case LX_PTRACE_SYSEMU:
@@ -603,7 +737,9 @@ LKD_SYSCALL(ptrace)
     case LX_PTRACE_GETFPREGS: return do_fpregs(t, pid, data, 0);
     case LX_PTRACE_SETFPREGS: return do_fpregs(t, pid, data, 1);
     case LX_PTRACE_GETREGSET: return regset_get(t, pid, addr, data, 0);
-    case LX_PTRACE_SETREGSET: return regset_set(t, pid, addr, data);
+    case LX_PTRACE_SETREGSET: return regset_set(t, pid, addr, data, 0);
+    case LX_PTRACE_GET_THREAD_AREA: return do_thread_area(t, pid, addr, data, 0);
+    case LX_PTRACE_SET_THREAD_AREA: return do_thread_area(t, pid, addr, data, 1);
     case LX_PTRACE_SETOPTIONS: return do_setoptions(t, pid, data);
     case LX_PTRACE_GETEVENTMSG: return do_geteventmsg(t, pid, data);
     case LX_PTRACE_GETSIGINFO: return do_siginfo(t, pid, data, 0);
@@ -617,13 +753,13 @@ LKD_SYSCALL(ptrace)
     case LX_PTRACE_SECCOMP_GET_FILTER: case LX_PTRACE_SECCOMP_GET_METADATA:
     case LX_PTRACE_GET_RSEQ_CONFIGURATION:
     case LX_PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: case LX_PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG:
-    case LX_PTRACE_GET_THREAD_AREA: case LX_PTRACE_SET_THREAD_AREA:
-    case LX_PTRACE_GETFPXREGS: case LX_PTRACE_SETFPXREGS:
-        /* Not modeled (no seccomp, no rseq, no syscall user dispatch, no 32-bit TLS, no queued-signal
+    case LX_PTRACE_GETFPXREGS: case LX_PTRACE_SETFPXREGS: /* 32-bit tracers only */
+        /* Not modeled (no seccomp, no rseq, no syscall user dispatch, no queued-signal
          * export, no LISTEN): the kernel's default of ptrace_request() is EIO. Logged, never faked. */
         lkd_log_once("ptrace: request 0x%llx is not implemented (EIO)", (unsigned long long)req);
         return -LX_EIO;
     default:
+        lkd_log_once("ptrace: unknown request 0x%llx (EIO)", (unsigned long long)req);
         return -LX_EIO;
     }
 }

@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "sig_priv.h"
 
 #define FX_NB 256
@@ -542,11 +543,21 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
 
 /* ---- timeouts --------------------------------------------------------------------------------- */
 
-static int read_ts(uint64_t uts, struct lx_timespec *ts)
+static int timespec_check(const struct lx_timespec *ts)
 {
-    if (lkd_user_read(uts, ts, sizeof *ts) < 0) return -LX_EFAULT;
     if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000) return -LX_EINVAL;
     return 0;
+}
+
+static int read_ts_compat(uint64_t uts, struct lx_timespec *ts, int compat)
+{
+    if (lkd_read_ts64(uts, ts, compat) < 0) return -LX_EFAULT;
+    return timespec_check(ts);
+}
+
+static int read_ts(uint64_t uts, struct lx_timespec *ts)
+{
+    return read_ts_compat(uts, ts, 0);
 }
 
 static int64_t ts_ns(const struct lx_timespec *ts)
@@ -889,7 +900,13 @@ LKD_SYSCALL(futex)
     int64_t deadline = -1;
     if (utime && cmd_has_timeout(cmd)) {
         struct lx_timespec ts;
-        int e = read_ts(utime, &ts);
+        int e;
+        if (rq->ia32_nr == 240) { /* futex with old_timespec32 */
+            if (lkd_ia32_read_ts32(utime, &ts) < 0) return -LX_EFAULT;
+            e = timespec_check(&ts);
+        } else {
+            e = read_ts_compat(utime, &ts, rq->ia32_nr != 0);
+        }
         if (e < 0) return e;
         if (cmd == LX_FUTEX_WAIT) deadline = lkd_host_mono_ns() + ts_ns(&ts);
         else if (cmd == LX_FUTEX_LOCK_PI) deadline = abs_deadline(&ts, 1);
@@ -1062,12 +1079,26 @@ static int handle_death(lkd_task *t, uint64_t uaddr, int pi, int pending_op)
     return 0;
 }
 
+/* A list entry: a 4-byte pointer in a compat task's list, 8 bytes otherwise. */
+static int read_robust_ptr(uint64_t gva, int compat, uint64_t *v)
+{
+    *v = 0;
+    return lkd_user_read(gva, v, compat ? 4 : 8) < 0 ? -1 : 0;
+}
+
 void lkd_futex_exit_robust_list(lkd_task *t)
 {
     uint64_t head = t->robust_list_head;
     if (!head) return;
+    int compat = t->robust_list_compat;
     struct lx_robust_list_head h;
-    if (lkd_user_read(head, &h, sizeof h) < 0) return;
+    if (compat) { /* compat_exit_robust_list */
+        struct lkd_ia32_robust_list_head c;
+        if (lkd_user_read(head, &c, sizeof c) < 0) return;
+        h.list = c.list;
+        h.futex_offset = c.futex_offset;
+        h.list_op_pending = c.list_op_pending;
+    } else if (lkd_user_read(head, &h, sizeof h) < 0) return;
     uint64_t entry = h.list & ~1ull;
     int pi = (int)(h.list & 1);
     uint64_t pending = h.list_op_pending & ~1ull;
@@ -1075,7 +1106,7 @@ void lkd_futex_exit_robust_list(lkd_task *t)
     unsigned limit = FX_ROBUST_LIMIT;
     while (entry != head) {
         uint64_t next;
-        if (lkd_user_read(entry, &next, sizeof next) < 0) return;
+        if (read_robust_ptr(entry, compat, &next) < 0) return;
         if (entry != pending && handle_death(t, entry + (uint64_t)h.futex_offset, pi, 0) < 0) return;
         entry = next & ~1ull;
         pi = (int)(next & 1);

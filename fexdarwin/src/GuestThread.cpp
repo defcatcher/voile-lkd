@@ -37,6 +37,7 @@ GuestThread* CreateGuestThread(GuestThread* Parent) {
   auto* T = new GuestThread();
   T->Tid = Parent ? ++G->NextTid + G->Pid : G->Pid;
   T->IsMain = Parent == nullptr;
+  T->Is32Bit = Parent ? Parent->Is32Bit : false;
   T->State = State;
   T->State->FrontendPtr = T;
   HitchLog::Attach(T->State);
@@ -112,6 +113,9 @@ void RunGuestThread(GuestThread* T) {
   St.rip = T->StartRip;
   St.gregs[X::REG_RSP] = T->StartRsp;
   St.gregs[X::REG_RAX] = T->StartRax;
+  // A 32-bit main thread starts with the 32-bit Linux selectors. A cloned child already copied its parent's
+  // segment state in CreateGuestThread.
+  if (T->Is32Bit && T->IsMain) LoadGuest32StartSegments(St);
   if (T->StartFsBase) St.fs_cached = T->StartFsBase;
   G->CTX->ExecuteThread(T->State);
   // ExecuteThread returns when the thread is told to stop. The process-wide exit paths never get here.

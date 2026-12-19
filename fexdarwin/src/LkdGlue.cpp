@@ -103,6 +103,21 @@ int SetRegs(lkd_task* t, const lkd_regs* R) {
   return 0;
 }
 
+// ---- TLS entries (ptrace thread-area requests) ----
+int GetTls(lkd_task* t, struct lx_user_desc Out[3]) {
+  auto* T = GT(t);
+  if (!T || (T != CurrentGuestThread && !T->Stopped.load())) return -LX_ESRCH;
+  Ia32GetTls(T, Out);
+  return 0;
+}
+
+int SetTls(lkd_task* t, const struct lx_user_desc In[3]) {
+  auto* T = GT(t);
+  if (!T || (T != CurrentGuestThread && !T->Stopped.load())) return -LX_ESRCH;
+  Ia32SetTls(T, In);
+  return 0;
+}
+
 int GetFp(lkd_task* t, int Kind, void* Buf, size_t* Len) {
   auto* T = GT(t);
   if (!T) return -LX_ESRCH;
@@ -159,27 +174,6 @@ void ReapDeadThreads() {
     }
     delete T;
   }
-}
-
-[[noreturn]] void EndGuestThread(GuestThread* T) {
-  pthread_t Host;
-  {
-    std::lock_guard<std::mutex> Lk(G->ThreadsLock);
-    std::erase(G->Threads, T);
-    Host = T->PThread;
-    T->PThread = nullptr; // no more kicks: the host thread is going away
-  }
-  int Status = 0;
-  G->Signals->UnregisterThread(T);
-  if (lkd_task_release(T->Task, &Status)) {
-    ExitProcess(Status);
-  }
-  // The main guest thread is joined by RunWithLkd itself; every other thread is reaped by a later thread creation.
-  if (!T->IsMain && Host) {
-    std::lock_guard<std::mutex> Lk(DeadLock);
-    DeadThreads.emplace_back(T, Host);
-  }
-  pthread_exit(nullptr);
 }
 
 // Loops lkd_signal_next until nothing is left. The guest registers must be current in the thread state.
@@ -460,6 +454,10 @@ int SpawnThread(lkd_task* Child, const lkd_regs* Start) {
   C->StartRax = Start->rax;
   C->StartFsBase = Start->fs_base;
   St.gs_cached = Start->gs_base;
+  if (Parent && Parent->HasCloneTls) {
+    memcpy(C->CloneTls, Parent->CloneTls, sizeof C->CloneTls);
+    ApplyIa32CloneTls(C);
+  }
   pthread_attr_t Attr;
   pthread_attr_init(&Attr);
   pthread_attr_setstacksize(&Attr, 8 << 20);
@@ -485,6 +483,7 @@ void InvalidateCode(uint64_t Gva, uint64_t Len) {
 // ---- signal frames ----
 int FrameBuild(lkd_task* t, const lkd_delivery* D) {
   auto* T = GT(t);
+  if (D->flags & LKD_SA_IA32_ABI) return Ia32FrameBuild(T, D);
   CancelGuardStep(T);
   auto* Th = T->State;
   auto& St = Th->CurrentFrame->State;
@@ -553,6 +552,7 @@ int FrameBuild(lkd_task* t, const lkd_delivery* D) {
 
 int FrameRestore(lkd_task* t, uint64_t* SavedMask, struct lx_stack_t* SavedStack) {
   auto* T = GT(t);
+  if (T->Ia32Sigreturn) return Ia32FrameRestore(T, T->Ia32Sigreturn, SavedMask, SavedStack);
   auto* Th = T->State;
   auto& St = Th->CurrentFrame->State;
   const uint64_t FrameAddr = St.gregs[X::REG_RSP] - sizeof(uint64_t); // the handler's ret popped pretcode
@@ -598,6 +598,8 @@ int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
   for (char** E = Img->envp; E && *E; E++) Req.Envp.emplace_back(*E);
   Req.StackTop = LkdStackTop;
   Req.HwCap = G->CTX->RunCPUIDFunction(1, 0).edx;
+  Req.ExeObj = Img->exe;
+  Req.InterpObj = Img->interp;
   std::string Err;
   if (!LkdLoadProgram(T, Req, &Err)) {
     // Past the point of no return Linux kills the process with SIGSEGV; LKD does the same when we fail here.
@@ -609,11 +611,16 @@ int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
   for (auto& R : St.gregs) R = 0;
   St.rip = T->StartRip;
   St.gregs[X::REG_RSP] = T->StartRsp;
-  // start_thread loads null DS, ES, FS and GS, whatever selectors the old image left there.
+  // start_thread loads null DS, ES, FS and GS, whatever selectors the old image left there. A 32-bit image starts with
+  // CS 0x23, SS = DS = ES 0x2b, FS = GS 0.
   St.ds_idx = St.es_idx = St.fs_idx = St.gs_idx = 0;
   St.ds_cached = St.es_cached = 0;
   St.fs_cached = 0;
   St.gs_cached = 0;
+  if (T->Is32Bit) LoadGuest32StartSegments(St);
+  else LoadGuestCodeSegments(St, GUEST_USER_CS);
+  // set_personality_ia32()/_64bit(): orig_ax of the new image is the execve number of its own table.
+  T->OrigRax = T->Is32Bit ? 11 : 59;
   ClearIa32TlsEntries(T); // flush_thread: the new image starts without the old one's TLS entries
   G->CTX->SetFlagsFromCompactedEFLAGS(Th, 0x202);
   ResetGuestFpForHandler(Th); // FCW 0x37f, MXCSR 0x1f80, clean x87/SSE/AVX registers
@@ -710,8 +717,31 @@ const lkd_engine_ops Ops = {
   .fork_child = ForkChild,
   .set_single_step = nullptr,
   .sud_shortcut = SudShortcut,
+  .get_tls = GetTls,
+  .set_tls = SetTls,
 };
 } // namespace
+
+[[noreturn]] void EndGuestThread(GuestThread* T) {
+  pthread_t Host;
+  {
+    std::lock_guard<std::mutex> Lk(G->ThreadsLock);
+    std::erase(G->Threads, T);
+    Host = T->PThread;
+    T->PThread = nullptr; // no more kicks: the host thread is going away
+  }
+  int Status = 0;
+  G->Signals->UnregisterThread(T);
+  if (lkd_task_release(T->Task, &Status)) {
+    ExitProcess(Status);
+  }
+  // The main guest thread is joined by RunWithLkd itself; every other thread is reaped by a later thread creation.
+  if (!T->IsMain && Host) {
+    std::lock_guard<std::mutex> Lk(DeadLock);
+    DeadThreads.emplace_back(T, Host);
+  }
+  pthread_exit(nullptr);
+}
 
 extern "C" uint64_t fexdarwin_kick_safepoint(GuestThread* T) {
   T->InLkd.store(true);
@@ -760,7 +790,7 @@ int LkdSetup() {
 // Syscall entry in LKD mode. Returns with the guest state updated; the caller does not touch RIP afterwards.
 void LkdHandleSyscall(GuestThread* T, FEXCore::Core::CpuStateFrame* Frame) {
   auto& St = Frame->State;
-  lkd_sysreq Rq;
+  lkd_sysreq Rq{}; // ia32_nr stays 0: LKD picks the i386 structure layouts by it
   Rq.nr = St.gregs[X::REG_RAX];
   Rq.a[0] = St.gregs[X::REG_RDI]; Rq.a[1] = St.gregs[X::REG_RSI]; Rq.a[2] = St.gregs[X::REG_RDX];
   Rq.a[3] = St.gregs[X::REG_R10]; Rq.a[4] = St.gregs[X::REG_R8]; Rq.a[5] = St.gregs[X::REG_R9];

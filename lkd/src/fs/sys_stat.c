@@ -6,7 +6,9 @@
 #include <sys/mount.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "fs_priv.h"
+#include "ia32_abi.h"
 
 #define LX_STATX__RESERVED 0x80000000u
 #define LX_ST_RDONLY 0x0001
@@ -59,7 +61,35 @@ int lkd_vfs_stat(lkd_task *t, int dirfd, const char *gpath, int flags, struct lx
     return rc;
 }
 
-static int64_t do_stat(lkd_task *t, int dirfd, uint64_t path_gva, uint64_t buf, int flags)
+/* Copy a stat result to a guest pointer: the x86-64 struct or the 96-byte i386 stat64 when the call
+ * entered through int $0x80. */
+static int write_stat_result(lkd_task *t, uint64_t gva, const struct lx_stat *st, int ia32)
+{
+    if (!ia32) return lkd_user_write(gva, st, sizeof *st) < 0 ? -LX_EFAULT : 0;
+    struct lkd_ia32_stat64 o;
+    memset(&o, 0, sizeof o);
+    o.st_dev = st->st_dev;
+    o.__st_ino = (uint32_t)st->st_ino;
+    o.st_mode = st->st_mode;
+    o.st_nlink = (uint32_t)st->st_nlink;
+    o.st_uid = st->st_uid;
+    o.st_gid = st->st_gid;
+    o.st_rdev = st->st_rdev;
+    o.st_size = st->st_size;
+    o.st_blksize = (uint32_t)st->st_blksize;
+    o.st_blocks = (uint64_t)st->st_blocks;
+    /* cp_stat64 truncates the times to 32 bits, it never fails on them. */
+    o.atime_sec = (uint32_t)st->st_atime_sec;
+    o.atime_nsec = (uint32_t)st->st_atime_nsec;
+    o.mtime_sec = (uint32_t)st->st_mtime_sec;
+    o.mtime_nsec = (uint32_t)st->st_mtime_nsec;
+    o.ctime_sec = (uint32_t)st->st_ctime_sec;
+    o.ctime_nsec = (uint32_t)st->st_ctime_nsec;
+    o.st_ino = st->st_ino;
+    return lkd_user_write(gva, &o, sizeof o) < 0 ? -LX_EFAULT : 0;
+}
+
+static int64_t do_stat(lkd_task *t, int dirfd, uint64_t path_gva, uint64_t buf, int flags, int ia32)
 {
     char path[LX_PATH_MAX];
     struct lx_stat st;
@@ -73,12 +103,12 @@ static int64_t do_stat(lkd_task *t, int dirfd, uint64_t path_gva, uint64_t buf, 
         rc = lkd_vfs_stat(t, dirfd, path, flags, &st);
     }
     if (rc < 0) return rc;
-    return lkd_user_write(buf, &st, sizeof st) < 0 ? -LX_EFAULT : 0;
+    return write_stat_result(t, buf, &st, ia32);
 }
 
-LKD_SYSCALL(stat) { return do_stat(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGP(1), 0); }
-LKD_SYSCALL(lstat) { return do_stat(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGP(1), LX_AT_SYMLINK_NOFOLLOW); }
-LKD_SYSCALL(newfstatat) { return do_stat(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2), LKD_ARGI(3)); }
+LKD_SYSCALL(stat) { return do_stat(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGP(1), 0, rq->ia32_nr != 0); }
+LKD_SYSCALL(lstat) { return do_stat(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGP(1), LX_AT_SYMLINK_NOFOLLOW, rq->ia32_nr != 0); }
+LKD_SYSCALL(newfstatat) { return do_stat(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2), LKD_ARGI(3), rq->ia32_nr != 0); }
 LKD_SYSCALL(fstat)
 {
     struct lx_stat st;
@@ -87,7 +117,7 @@ LKD_SYSCALL(fstat)
     int rc = fs_obj_stat(t, o, &st);
     lkd_fdobj_put(o);
     if (rc < 0) return rc;
-    return lkd_user_write(LKD_ARGP(1), &st, sizeof st) < 0 ? -LX_EFAULT : 0;
+    return write_stat_result(t, LKD_ARGP(1), &st, rq->ia32_nr != 0);
 }
 
 /* statx(2): host objects give the birth time (STATX_BTIME) and the mount id when asked. */
@@ -174,8 +204,32 @@ static int host_statfs(const char *host, const struct fs_mount *m, struct lx_sta
     return 0;
 }
 
+/* put_compat_statfs64 */
+static int64_t put_statfs64(uint64_t gva, const struct lx_statfs *s)
+{
+    if (((uint64_t)s->f_bsize | (uint64_t)s->f_frsize) >> 32) return -LX_EOVERFLOW;
+    struct lkd_ia32_statfs64 c;
+    memset(&c, 0, sizeof c);
+    c.f_type = (uint32_t)s->f_type;
+    c.f_bsize = (uint32_t)s->f_bsize;
+    c.f_blocks = s->f_blocks;
+    c.f_bfree = s->f_bfree;
+    c.f_bavail = s->f_bavail;
+    c.f_files = s->f_files;
+    c.f_ffree = s->f_ffree;
+    c.f_fsid[0] = s->f_fsid[0];
+    c.f_fsid[1] = s->f_fsid[1];
+    c.f_namelen = (uint32_t)s->f_namelen;
+    c.f_frsize = (uint32_t)s->f_frsize;
+    c.f_flags = (uint32_t)s->f_flags;
+    return lkd_user_write(gva, &c, sizeof c) < 0 ? -LX_EFAULT : 0;
+}
+
 LKD_SYSCALL(statfs)
 {
+    /* int $0x80 statfs64 268: (path, size of the buffer, buffer) */
+    int compat64 = rq->ia32_nr == 268;
+    if (compat64 && LKD_ARGUI(1) != sizeof(struct lkd_ia32_statfs64)) return -LX_EINVAL;
     char path[LX_PATH_MAX];
     int n = fs_get_path(LKD_ARGP(0), path);
     if (n < 0) return n;
@@ -189,11 +243,14 @@ LKD_SYSCALL(statfs)
     }
     free(r);
     if (rc < 0) return rc;
+    if (compat64) return put_statfs64(LKD_ARGP(2), &s);
     return lkd_user_write(LKD_ARGP(1), &s, sizeof s) < 0 ? -LX_EFAULT : 0;
 }
 
 LKD_SYSCALL(fstatfs)
 {
+    int compat64 = rq->ia32_nr == 269; /* fstatfs64(fd, size, buffer) */
+    if (compat64 && LKD_ARGUI(1) != sizeof(struct lkd_ia32_statfs64)) return -LX_EINVAL;
     lkd_fdobj *o = lkd_fd_get(t, LKD_ARGI(0), NULL);
     if (!o) return -LX_EBADF;
     struct lx_statfs s;
@@ -212,6 +269,7 @@ LKD_SYSCALL(fstatfs)
     } else virt_statfs(NULL, &s);  /* anon inode objects of other modules */
     lkd_fdobj_put(o);
     if (rc < 0) return rc;
+    if (compat64) return put_statfs64(LKD_ARGP(2), &s);
     return lkd_user_write(LKD_ARGP(1), &s, sizeof s) < 0 ? -LX_EFAULT : 0;
 }
 

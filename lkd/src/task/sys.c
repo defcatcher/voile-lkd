@@ -12,6 +12,7 @@
 
 #include "famsvc.h"
 #include "fd.h"
+#include "ia32_abi.h"
 #include "mm.h"
 #include "ptrace.h"
 #include "sig.h"
@@ -94,6 +95,11 @@ LKD_SYSCALL(getrlimit)
     if (res >= LX_RLIM_NLIMITS) return -LX_EINVAL;
     struct lx_rlimit r;
     rlimit_get(t, 0, res, &r);
+    if (rq->ia32_nr) { /* compat_sys_getrlimit: values past 32 bits read as COMPAT_RLIM_INFINITY */
+        struct lkd_ia32_rlimit c = { r.rlim_cur > 0xffffffffu ? 0xffffffffu : (uint32_t)r.rlim_cur,
+                                     r.rlim_max > 0xffffffffu ? 0xffffffffu : (uint32_t)r.rlim_max };
+        return lkd_user_write(LKD_ARGP(1), &c, sizeof c) ? -LX_EFAULT : 0;
+    }
     return lkd_user_write(LKD_ARGP(1), &r, sizeof r) ? -LX_EFAULT : 0;
 }
 
@@ -216,6 +222,7 @@ LKD_SYSCALL(getrusage)
     else if (who == LX_RUSAGE_THREAD) thread_rusage(&ru);
     else if (who == LX_RUSAGE_CHILDREN) children_rusage(t, &ru);
     else return -LX_EINVAL;
+    if (rq->ia32_nr) return write_ia32_rusage(LKD_ARGP(1), &ru);
     return lkd_user_write(LKD_ARGP(1), &ru, sizeof ru) ? -LX_EFAULT : 0;
 }
 
@@ -266,6 +273,26 @@ LKD_SYSCALL(sysinfo)
     fam_unlock();
     si.procs = (uint16_t)threads; /* nr_threads of the guest system (the family) */
     si.mem_unit = 1;
+    if (rq->ia32_nr) { /* compat_sys_sysinfo: sizes that do not fit 32 bits are counted in pages */
+        int shift = 0;
+        if ((si.totalram >> 32) || (si.totalswap >> 32))
+            while (si.mem_unit < 4096) { si.mem_unit <<= 1; shift++; }
+        struct lkd_ia32_sysinfo c;
+        memset(&c, 0, sizeof c);
+        c.uptime = (int32_t)si.uptime;
+        for (int i = 0; i < 3; i++) c.loads[i] = (uint32_t)si.loads[i];
+        c.totalram = (uint32_t)(si.totalram >> shift);
+        c.freeram = (uint32_t)(si.freeram >> shift);
+        c.sharedram = (uint32_t)(si.sharedram >> shift);
+        c.bufferram = (uint32_t)(si.bufferram >> shift);
+        c.totalswap = (uint32_t)(si.totalswap >> shift);
+        c.freeswap = (uint32_t)(si.freeswap >> shift);
+        c.procs = si.procs;
+        c.totalhigh = (uint32_t)(si.totalhigh >> shift);
+        c.freehigh = (uint32_t)(si.freehigh >> shift);
+        c.mem_unit = si.mem_unit;
+        return lkd_user_write(LKD_ARGP(0), &c, sizeof c) ? -LX_EFAULT : 0;
+    }
     return lkd_user_write(LKD_ARGP(0), &si, sizeof si) ? -LX_EFAULT : 0;
 }
 
@@ -301,7 +328,8 @@ LKD_SYSCALL(sched_getaffinity)
 {
     uint64_t len = LKD_ARGU(1);
     if (len * 8 < (uint64_t)ncpus()) return -LX_EINVAL;
-    if (len & 7) return -LX_EINVAL;
+    int compat = rq->ia32_nr != 0; /* compat_sys_sched_getaffinity: len in 32-bit longs */
+    if (len & (compat ? 3 : 7)) return -LX_EINVAL;
     struct fam_tid remote;
     int err;
     lkd_task *x = find_target(t, LKD_ARGI(0), &remote, &err);
@@ -309,7 +337,9 @@ LKD_SYSCALL(sched_getaffinity)
     uint64_t mask = x ? x->affinity : remote.affinity;
     if (x) lkd_task_put(x);
     mask &= online_mask();
-    return lkd_user_write(LKD_ARGP(2), &mask, sizeof mask) ? -LX_EFAULT : (int64_t)sizeof mask;
+    /* cpumask_size() is 8 bytes here; a compat caller with a 4-byte buffer gets the low half */
+    size_t n = compat && len < sizeof mask ? (size_t)len : sizeof mask;
+    return lkd_user_write(LKD_ARGP(2), &mask, n) ? -LX_EFAULT : (int64_t)n;
 }
 
 static int set_affinity_local(lkd_task *x, uint64_t mask)
@@ -652,7 +682,10 @@ LKD_SYSCALL(set_tid_address)
 
 LKD_SYSCALL(set_robust_list)
 {
-    if (LKD_ARGU(1) != sizeof(struct lx_robust_list_head)) return -LX_EINVAL;
+    int compat = rq->ia32_nr != 0;
+    if (LKD_ARGU(1) != (compat ? sizeof(struct lkd_ia32_robust_list_head) : sizeof(struct lx_robust_list_head)))
+        return -LX_EINVAL;
+    t->robust_list_compat = (uint8_t)compat;
     t->robust_list_head = LKD_ARGP(0);
     t->robust_list_len = LKD_ARGU(1);
     return 0;

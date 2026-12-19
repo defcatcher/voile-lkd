@@ -17,7 +17,13 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/ioctl.h>
+#include <sys/sockio.h>
 
+#include "ia32_abi.h"
 #include "net_priv.h"
 
 #define LX_UIO_MAXIOV 1024
@@ -43,7 +49,7 @@ static void sigpipe(lkd_task *t)
 }
 
 /* Build host iovecs for guest iovecs after validating every range. */
-static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write, struct iovec **out, uint64_t *total)
+static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write, struct iovec **out, uint64_t *total, int compat)
 {
     if (n > LX_UIO_MAXIOV) return -LX_EMSGSIZE;
     *total = 0;
@@ -52,7 +58,19 @@ static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write, struct iov
     struct lx_iovec *liov = malloc(n * sizeof *liov);
     struct iovec *hiov = malloc(n * sizeof *hiov);
     if (!liov || !hiov) { free(liov); free(hiov); return -LX_ENOMEM; }
-    if (lkd_user_read(iov_gva, liov, n * sizeof *liov) < 0) { free(liov); free(hiov); return -LX_EFAULT; }
+    if (compat) {
+        struct lkd_ia32_iovec *c = malloc(n * sizeof *c);
+        if (!c || lkd_user_read(iov_gva, c, n * sizeof *c) < 0) {
+            int e = c ? -LX_EFAULT : -LX_ENOMEM;
+            free(c); free(liov); free(hiov);
+            return e;
+        }
+        for (uint64_t i = 0; i < n; i++) {
+            liov[i].iov_base = c[i].iov_base;
+            liov[i].iov_len = (uint64_t)(int64_t)(int32_t)c[i].iov_len;
+        }
+        free(c);
+    } else if (lkd_user_read(iov_gva, liov, n * sizeof *liov) < 0) { free(liov); free(hiov); return -LX_EFAULT; }
     for (uint64_t i = 0; i < n; i++) {
         if ((int64_t)liov[i].iov_len < 0) { free(liov); free(hiov); return -LX_EINVAL; }
         if (liov[i].iov_len && lkd_mm_check_range(liov[i].iov_base, liov[i].iov_len, for_write) < 0) {
@@ -112,6 +130,37 @@ static int64_t errq_take(struct net_sock *sk, struct lx_sock_extended_err *ee, u
     return 0;
 }
 
+/* The payload limit of a don't-fragment datagram to a loopback address, or 0 when none applies. Darwin's lo0
+ * accepts IP_DONTFRAG and still sends a datagram larger than its MTU (seen on macOS 27.2.1), where Linux
+ * answers EMSGSIZE, so LKD checks the size itself. */
+static uint64_t df_loopback_limit(lkd_fdobj *o, struct net_sock *sk, const struct net_haddr *to)
+{
+    if (sk->type != LX_SOCK_DGRAM || (sk->domain != LX_AF_INET && sk->domain != LX_AF_INET6)) return 0;
+    int m = sk->domain == LX_AF_INET ? atomic_load(&sk->pmtudisc) : atomic_load(&sk->pmtudisc6);
+    if (m != LX_IP_PMTUDISC_DO && m != LX_IP_PMTUDISC_PROBE &&
+        !(sk->domain == LX_AF_INET6 && atomic_load(&sk->dontfrag6))) return 0;
+    struct sockaddr_storage ss;
+    if (to) ss = to->ss;
+    else {
+        socklen_t l = sizeof ss;
+        if (getpeername(o->host_fd, (struct sockaddr *)&ss, &l) != 0) return 0;
+    }
+    uint64_t headers;
+    if (ss.ss_family == AF_INET) {
+        if ((ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr) >> 24) != 127) return 0;
+        headers = 20 + 8;
+    } else if (ss.ss_family == AF_INET6) {
+        const struct in6_addr *a = &((struct sockaddr_in6 *)&ss)->sin6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(a)) headers = 40 + 8;
+        else if (IN6_IS_ADDR_V4MAPPED(a) && a->s6_addr[12] == 127) headers = 20 + 8;
+        else return 0;
+    } else return 0;
+    struct ifreq ifr = { 0 };
+    strlcpy(ifr.ifr_name, "lo0", sizeof ifr.ifr_name);
+    if (ioctl(o->host_fd, SIOCGIFMTU, &ifr) != 0 || (uint64_t)ifr.ifr_mtu <= headers) return 0;
+    return (uint64_t)ifr.ifr_mtu - headers;
+}
+
 /* Core of every send: iov already built. to may be NULL. Control (host) may be NULL. */
 static int64_t send_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcnt, uint64_t total, int lx_flags,
                          struct net_haddr *to, void *ctl, socklen_t ctllen)
@@ -135,6 +184,10 @@ static int64_t send_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcn
     if (!sk->owned_nonblock) hf |= MSG_DONTWAIT;
     int err = atomic_exchange(&sk->pending_err, 0);
     if (err) return -err;
+    uint64_t df_limit = df_loopback_limit(o, sk, to);
+    if (df_limit && total > df_limit) {
+        return -LX_EMSGSIZE;
+    }
     uint64_t sent = 0;
     struct msghdr m = { 0 };
     if (to) { m.msg_name = &to->ss; m.msg_namelen = to->len; }
@@ -309,19 +362,99 @@ LKD_SYSCALL(recvfrom)
 
 /* ---- sendmsg / recvmsg ------------------------------------------------------------------------- */
 
+/* The message header in the native layout, whatever the caller's. */
+static int read_msghdr(uint64_t gva, struct lx_msghdr *mh, int compat)
+{
+    if (!compat) return lkd_user_read(gva, mh, sizeof *mh) < 0 ? -1 : 0;
+    struct lkd_ia32_msghdr c;
+    if (lkd_user_read(gva, &c, sizeof c) < 0) return -1;
+    memset(mh, 0, sizeof *mh);
+    mh->msg_name = c.msg_name;
+    mh->msg_namelen = c.msg_namelen;
+    mh->msg_iov = c.msg_iov;
+    mh->msg_iovlen = c.msg_iovlen;
+    mh->msg_control = c.msg_control;
+    mh->msg_controllen = c.msg_controllen;
+    mh->msg_flags = (int)c.msg_flags;
+    return 0;
+}
+
+/* The three fields recvmsg writes back. */
+static int write_msg_result(uint64_t gva, int compat, int32_t namelen, uint64_t controllen, int flags)
+{
+    if (compat) {
+        uint32_t cl = (uint32_t)controllen;
+        return lkd_user_write(gva + offsetof(struct lkd_ia32_msghdr, msg_namelen), &namelen, sizeof namelen) < 0 ||
+               lkd_user_write(gva + offsetof(struct lkd_ia32_msghdr, msg_controllen), &cl, sizeof cl) < 0 ||
+               lkd_user_write(gva + offsetof(struct lkd_ia32_msghdr, msg_flags), &flags, sizeof flags) < 0 ? -1 : 0;
+    }
+    return lkd_user_write(gva + offsetof(struct lx_msghdr, msg_namelen), &namelen, sizeof namelen) < 0 ||
+           lkd_user_write(gva + offsetof(struct lx_msghdr, msg_controllen), &controllen, sizeof controllen) < 0 ||
+           lkd_user_write(gva + offsetof(struct lx_msghdr, msg_flags), &flags, sizeof flags) < 0 ? -1 : 0;
+}
+
+/* Control message sizes: the header is 16 bytes aligned to 8, or 12 bytes aligned to 4 for a compat call. */
+static uint64_t cmsg_hdr_size(int compat) { return compat ? sizeof(struct lkd_ia32_cmsghdr) : sizeof(struct lx_cmsghdr); }
+static uint64_t cmsg_len_of(uint64_t data, int compat) { return cmsg_hdr_size(compat) + data; }
+static uint64_t cmsg_space_of(uint64_t data, int compat)
+{
+    uint64_t a = compat ? 3 : 7;
+    return cmsg_hdr_size(compat) + ((data + a) & ~a);
+}
+
+/* One control message with dlen bytes of data at gva (the caller has checked that cmsg_len_of fits). */
+static int write_cmsg(uint64_t gva, int compat, int level, int type, const void *data, uint64_t dlen)
+{
+    if (compat) {
+        struct lkd_ia32_cmsghdr c = { (uint32_t)cmsg_len_of(dlen, 1), level, type };
+        if (lkd_user_write(gva, &c, sizeof c) < 0) return -1;
+    } else {
+        struct lx_cmsghdr c = { cmsg_len_of(dlen, 0), level, type };
+        if (lkd_user_write(gva, &c, sizeof c) < 0) return -1;
+    }
+    return lkd_user_write(gva + cmsg_hdr_size(compat), data, dlen) < 0 ? -1 : 0;
+}
+
+/* cmsghdr_from_user_compat_to_kern: a compat control buffer rewritten in the native layout (*len updated). */
+static int64_t cmsg_from_compat(uint8_t **buf, uint64_t *len)
+{
+    uint8_t *out = calloc(1, *len * 2 + 16);
+    if (!out) return -LX_ENOMEM;
+    uint64_t n = 0;
+    for (uint64_t off = 0; off + sizeof(struct lkd_ia32_cmsghdr) <= *len;) {
+        struct lkd_ia32_cmsghdr c;
+        memcpy(&c, *buf + off, sizeof c);
+        if (c.cmsg_len < sizeof c || c.cmsg_len > *len - off) { free(out); return -LX_EINVAL; }
+        uint64_t dlen = c.cmsg_len - sizeof c;
+        struct lx_cmsghdr h = { sizeof h + dlen, c.cmsg_level, c.cmsg_type };
+        memcpy(out + n, &h, sizeof h);
+        memcpy(out + n + sizeof h, *buf + off + sizeof c, dlen);
+        n += LX_CMSG_ALIGN(h.cmsg_len);
+        off += (c.cmsg_len + 3ull) & ~3ull;
+    }
+    free(*buf);
+    *buf = out;
+    *len = n;
+    return 0;
+}
+
 /* Parse the guest control buffer into a host control buffer (SCM_RIGHTS only). */
 static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, uint64_t ctl_gva, uint64_t ctl_len,
-                              uint8_t **hctl, socklen_t *hlen, int *hfds, int *nh)
+                              uint8_t **hctl, socklen_t *hlen, int *hfds, int *nh, int compat)
 {
     *hctl = NULL;
     *hlen = 0;
     *nh = 0;
     if (ctl_len > 0x7fffffff) return -LX_ENOBUFS;
-    if (ctl_len < sizeof(struct lx_cmsghdr)) return 0;
+    if (ctl_len < cmsg_hdr_size(compat)) return 0;
     if (ctl_len > 65536) return -LX_ENOBUFS;        /* sysctl_optmem_max */
     uint8_t *buf = malloc(ctl_len);
     if (!buf) return -LX_ENOMEM;
     if (lkd_user_read(ctl_gva, buf, ctl_len) < 0) { free(buf); return -LX_EFAULT; }
+    if (compat) {
+        int64_t ce = cmsg_from_compat(&buf, &ctl_len);
+        if (ce < 0) { free(buf); return ce; }
+    }
     int64_t ret = 0;
     int nguest = 0;
     int to_family = -1;                             /* looked up at the first SCM_RIGHTS */
@@ -393,17 +526,17 @@ static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, u
     return 0;
 }
 
-static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags)
+static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int compat)
 {
     struct lx_msghdr mh;
-    if (lkd_user_read(msg_gva, &mh, sizeof mh) < 0) return -LX_EFAULT;
+    if (read_msghdr(msg_gva, &mh, compat) < 0) return -LX_EFAULT;
     int e;
     lkd_fdobj *o = net_sock_get(t, fd, &e);
     if (!o) return e;
     struct net_sock *sk = o->priv;
     struct iovec *iov = NULL;
     uint64_t total = 0;
-    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 0, &iov, &total);
+    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 0, &iov, &total, compat);
     if (r < 0) { lkd_fdobj_put(o); return r; }
     struct net_haddr ha;
     struct net_haddr *to = NULL;
@@ -419,7 +552,7 @@ static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags)
     socklen_t hlen = 0;
     int hfds[HOST_MAX_FDS];
     int nh = 0;
-    r = build_send_ctl(t, o, sk, mh.msg_control, mh.msg_controllen, &hctl, &hlen, hfds, &nh);
+    r = build_send_ctl(t, o, sk, mh.msg_control, mh.msg_controllen, &hctl, &hlen, hfds, &nh, compat);
     if (r < 0) goto out;
     r = send_core(t, o, iov, (int)mh.msg_iovlen, total, flags, to, hctl, hlen);
     for (int i = 0; i < nh; i++) close(hfds[i]);   /* the host duplicated what was in flight */
@@ -431,12 +564,12 @@ out:
     return r;
 }
 
-LKD_SYSCALL(sendmsg) { return do_sendmsg(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGI(2)); }
+LKD_SYSCALL(sendmsg) { return do_sendmsg(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGI(2), rq->ia32_nr != 0); }
 
 /* Turn the host control data into guest control data (scm_detach_fds). Returns the guest bytes used
  * and sets *ctrunc. Every received host descriptor is either installed or closed. */
 static int64_t deliver_rights(lkd_task *t, uint8_t *hctl, socklen_t hlen, uint64_t ctl_gva, uint64_t ctl_cap,
-                           int cloexec, int *ctrunc)
+                           int cloexec, int *ctrunc, int compat)
 {
     int hfds[HOST_MAX_FDS * 2];
     int n = 0;
@@ -453,7 +586,7 @@ static int64_t deliver_rights(lkd_task *t, uint8_t *hctl, socklen_t hlen, uint64
     if (!n) return 0;
     lkd_fdobj *objs[HOST_MAX_FDS * 2];
     int nobj = net_scm_import(t, hfds, n, objs, (int)(sizeof objs / sizeof objs[0]));
-    int fdmax = ctl_cap >= sizeof(struct lx_cmsghdr) ? (int)((ctl_cap - sizeof(struct lx_cmsghdr)) / sizeof(int32_t)) : 0;
+    int fdmax = ctl_cap >= cmsg_hdr_size(compat) ? (int)((ctl_cap - cmsg_hdr_size(compat)) / sizeof(int32_t)) : 0;
     int32_t gfds[HOST_MAX_FDS * 2];
     int inst = 0;
     for (int i = 0; i < nobj; i++) {
@@ -468,10 +601,9 @@ static int64_t deliver_rights(lkd_task *t, uint8_t *hctl, socklen_t hlen, uint64
         }
     }
     if (!inst) { if (nobj) *ctrunc = 1; return 0; }
-    struct lx_cmsghdr ch = { LX_CMSG_LEN((size_t)inst * 4), LX_SOL_SOCKET, LX_SCM_RIGHTS };
-    uint64_t used = LX_CMSG_SPACE((size_t)inst * 4);
+    uint64_t used = cmsg_space_of((uint64_t)inst * 4, compat);
     if (used > ctl_cap) used = ctl_cap;
-    if (lkd_user_write(ctl_gva, &ch, sizeof ch) < 0 || lkd_user_write(ctl_gva + sizeof ch, gfds, (size_t)inst * 4) < 0) {
+    if (write_cmsg(ctl_gva, compat, LX_SOL_SOCKET, LX_SCM_RIGHTS, gfds, (uint64_t)inst * 4) < 0) {
         for (int i = 0; i < inst; i++) lkd_fd_close(t, gfds[i]);
         return -LX_EFAULT;
     }
@@ -480,17 +612,16 @@ static int64_t deliver_rights(lkd_task *t, uint8_t *hctl, socklen_t hlen, uint64
 
 /* scm_recv: credentials first (when SO_PASSCRED is on and the peer is known), then the descriptors. */
 static int64_t deliver_ctl(lkd_task *t, lkd_fdobj *o, uint8_t *hctl, socklen_t hlen, uint64_t ctl_gva,
-                           uint64_t ctl_cap, int cloexec, int *ctrunc)
+                           uint64_t ctl_cap, int cloexec, int *ctrunc, int compat)
 {
     struct net_sock *sk = o->priv;
     uint64_t used0 = 0;
     if (atomic_load(&sk->passcred) && sk->domain == LX_AF_UNIX) {
         struct lx_ucred u;
         if (net_peer_cred(o, &u)) {
-            if (ctl_cap >= LX_CMSG_LEN(sizeof u)) {
-                struct lx_cmsghdr ch = { LX_CMSG_LEN(sizeof u), LX_SOL_SOCKET, LX_SCM_CREDENTIALS };
-                if (lkd_user_write(ctl_gva, &ch, sizeof ch) < 0 || lkd_user_write(ctl_gva + sizeof ch, &u, sizeof u) < 0) return -LX_EFAULT;
-                used0 = LX_CMSG_SPACE(sizeof u);
+            if (ctl_cap >= cmsg_len_of(sizeof u, compat)) {
+                if (write_cmsg(ctl_gva, compat, LX_SOL_SOCKET, LX_SCM_CREDENTIALS, &u, sizeof u) < 0) return -LX_EFAULT;
+                used0 = cmsg_space_of(sizeof u, compat);
                 if (used0 > ctl_cap) used0 = ctl_cap;
             } else {
                 *ctrunc = 1;
@@ -499,13 +630,13 @@ static int64_t deliver_ctl(lkd_task *t, lkd_fdobj *o, uint8_t *hctl, socklen_t h
     }
     int64_t r = 0;
     if (hlen) {
-        r = deliver_rights(t, hctl, hlen, ctl_gva + used0, ctl_cap - used0, cloexec, ctrunc);
+        r = deliver_rights(t, hctl, hlen, ctl_gva + used0, ctl_cap - used0, cloexec, ctrunc, compat);
         if (r < 0) return r;
     }
     return (int64_t)used0 + r;
 }
 
-static int64_t recv_errqueue(lkd_fdobj *o, uint64_t msg_gva, const struct lx_msghdr *mh)
+static int64_t recv_errqueue(lkd_fdobj *o, uint64_t msg_gva, const struct lx_msghdr *mh, int compat)
 {
     struct net_sock *sk = o->priv;
     struct lx_sock_extended_err ee;
@@ -522,11 +653,10 @@ static int64_t recv_errqueue(lkd_fdobj *o, uint64_t msg_gva, const struct lx_msg
     uint32_t dlen = (uint32_t)sizeof ee + (v6 ? (uint32_t)sizeof(struct lx_sockaddr_in6) : (uint32_t)sizeof(struct lx_sockaddr_in));
     int lxf = LX_MSG_ERRQUEUE;
     uint64_t used = 0;
-    if (mh->msg_control && mh->msg_controllen >= LX_CMSG_LEN(dlen)) {
-        struct lx_cmsghdr ch = { LX_CMSG_LEN(dlen), v6 ? LX_IPPROTO_IPV6 : LX_IPPROTO_IP, v6 ? LX_IPV6_RECVERR : LX_IP_RECVERR };
-        if (lkd_user_write(mh->msg_control, &ch, sizeof ch) < 0 ||
-            lkd_user_write(mh->msg_control + sizeof ch, data, dlen) < 0) return -LX_EFAULT;
-        used = LX_CMSG_SPACE(dlen) <= mh->msg_controllen ? LX_CMSG_SPACE(dlen) : LX_CMSG_LEN(dlen);
+    if (mh->msg_control && mh->msg_controllen >= cmsg_len_of(dlen, compat)) {
+        if (write_cmsg(mh->msg_control, compat, v6 ? LX_IPPROTO_IPV6 : LX_IPPROTO_IP,
+                       v6 ? LX_IPV6_RECVERR : LX_IP_RECVERR, data, dlen) < 0) return -LX_EFAULT;
+        used = cmsg_space_of(dlen, compat) <= mh->msg_controllen ? cmsg_space_of(dlen, compat) : cmsg_len_of(dlen, compat);
     } else {
         lxf |= LX_MSG_CTRUNC;   /* put_cmsg without room */
     }
@@ -536,28 +666,25 @@ static int64_t recv_errqueue(lkd_fdobj *o, uint64_t msg_gva, const struct lx_msg
         if (n && lkd_user_write(mh->msg_name, a, n) < 0) return -LX_EFAULT;
         nl = (int32_t)al;
     }
-    if (lkd_user_write(msg_gva + offsetof(struct lx_msghdr, msg_namelen), &nl, sizeof nl) < 0 ||
-        lkd_user_write(msg_gva + offsetof(struct lx_msghdr, msg_controllen), &used, sizeof used) < 0 ||
-        lkd_user_write(msg_gva + offsetof(struct lx_msghdr, msg_flags), &lxf, sizeof lxf) < 0)
-        return -LX_EFAULT;
+    if (write_msg_result(msg_gva, compat, nl, used, lxf) < 0) return -LX_EFAULT;
     return 0; /* no payload is kept (the host does not return the failed datagram) */
 }
 
-static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int nonblock_extra)
+static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int nonblock_extra, int compat)
 {
     struct lx_msghdr mh;
-    if (lkd_user_read(msg_gva, &mh, sizeof mh) < 0) return -LX_EFAULT;
+    if (read_msghdr(msg_gva, &mh, compat) < 0) return -LX_EFAULT;
     int e;
     lkd_fdobj *o = net_sock_get(t, fd, &e);
     if (!o) return e;
     if (flags & LX_MSG_ERRQUEUE) {
-        int64_t r = recv_errqueue(o, msg_gva, &mh);
+        int64_t r = recv_errqueue(o, msg_gva, &mh, compat);
         lkd_fdobj_put(o);
         return r;
     }
     struct iovec *iov = NULL;
     uint64_t total = 0;
-    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 1, &iov, &total);
+    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 1, &iov, &total, compat);
     if (r < 0) { lkd_fdobj_put(o); return r; }
     if (mh.msg_namelen < 0) { free(iov); lkd_fdobj_put(o); return -LX_EINVAL; }
     struct rcvout out;
@@ -570,7 +697,7 @@ static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int 
         int ctrunc = 0;
         int64_t used = 0;
         used = deliver_ctl(t, o, out.ctl, out.ctllen, mh.msg_control, mh.msg_control ? mh.msg_controllen : 0,
-                           (flags & LX_MSG_CMSG_CLOEXEC) != 0, &ctrunc);
+                           (flags & LX_MSG_CMSG_CLOEXEC) != 0, &ctrunc, compat);
         if (used < 0) { r = used; goto out; }
         int lxf = lkd_msgflags_from_host(out.hflags_out & (MSG_EOR | MSG_TRUNC | MSG_OOB)) | (ctrunc ? LX_MSG_CTRUNC : 0);
         if (flags & LX_MSG_CMSG_CLOEXEC) lxf |= LX_MSG_CMSG_CLOEXEC;   /* ____sys_recvmsg keeps it */
@@ -581,10 +708,7 @@ static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int 
             nl = (int32_t)out.namelen;
         }
         uint64_t cl = (uint64_t)used;
-        if (lkd_user_write(msg_gva + offsetof(struct lx_msghdr, msg_namelen), &nl, sizeof nl) < 0 ||
-            lkd_user_write(msg_gva + offsetof(struct lx_msghdr, msg_controllen), &cl, sizeof cl) < 0 ||
-            lkd_user_write(msg_gva + offsetof(struct lx_msghdr, msg_flags), &lxf, sizeof lxf) < 0)
-            r = -LX_EFAULT;
+        if (write_msg_result(msg_gva, compat, nl, cl, lxf) < 0) r = -LX_EFAULT;
     }
 out:
     free(out.ctl);
@@ -593,7 +717,7 @@ out:
     return r;
 }
 
-LKD_SYSCALL(recvmsg) { return do_recvmsg(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGI(2), 0); }
+LKD_SYSCALL(recvmsg) { return do_recvmsg(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGI(2), 0, rq->ia32_nr != 0); }
 
 /* ---- sendmmsg / recvmmsg ----------------------------------------------------------------------- */
 
@@ -603,15 +727,18 @@ LKD_SYSCALL(sendmmsg)
     uint64_t vec = LKD_ARGP(1);
     unsigned vlen = LKD_ARGUI(2);
     int flags = LKD_ARGI(3);
+    int compat = rq->ia32_nr != 0;
+    size_t stride = compat ? sizeof(struct lkd_ia32_mmsghdr) : sizeof(struct lx_mmsghdr);
+    size_t len_off = compat ? offsetof(struct lkd_ia32_mmsghdr, msg_len) : offsetof(struct lx_mmsghdr, msg_len);
     if (vlen > LX_UIO_MAXIOV) vlen = LX_UIO_MAXIOV;
     unsigned i;
     int64_t err = 0;
     for (i = 0; i < vlen; i++) {
-        uint64_t m = vec + (uint64_t)i * sizeof(struct lx_mmsghdr);
-        int64_t r = do_sendmsg(t, fd, m, flags);
+        uint64_t m = vec + (uint64_t)i * stride;
+        int64_t r = do_sendmsg(t, fd, m, flags, compat);
         if (r < 0) { err = r; break; }
         uint32_t len = (uint32_t)r;
-        if (lkd_user_write(m + offsetof(struct lx_mmsghdr, msg_len), &len, sizeof len) < 0) { err = -LX_EFAULT; break; }
+        if (lkd_user_write(m + len_off, &len, sizeof len) < 0) { err = -LX_EFAULT; break; }
     }
     return i ? (int64_t)i : err;
 }
@@ -624,9 +751,13 @@ LKD_SYSCALL(recvmmsg)
     int flags = LKD_ARGI(3);
     uint64_t tsp = LKD_ARGP(4);
     int64_t deadline = -1;
+    int compat = rq->ia32_nr != 0;
+    int old32 = rq->ia32_nr == 337; /* recvmmsg with old_timespec32; 417 is recvmmsg_time64 */
+    size_t stride = compat ? sizeof(struct lkd_ia32_mmsghdr) : sizeof(struct lx_mmsghdr);
+    size_t len_off = compat ? offsetof(struct lkd_ia32_mmsghdr, msg_len) : offsetof(struct lx_mmsghdr, msg_len);
     if (tsp) {
         struct lx_timespec ts;
-        if (lkd_user_read(tsp, &ts, sizeof ts) < 0) return -LX_EFAULT;
+        if (old32 ? lkd_ia32_read_ts32(tsp, &ts) < 0 : lkd_read_ts64(tsp, &ts, compat) < 0) return -LX_EFAULT;
         if (!net_ts_valid(&ts)) return -LX_EINVAL;
         deadline = net_deadline_from_ts(&ts);
     }
@@ -634,12 +765,12 @@ LKD_SYSCALL(recvmmsg)
     unsigned i;
     int64_t err = 0;
     for (i = 0; i < vlen; i++) {
-        uint64_t m = vec + (uint64_t)i * sizeof(struct lx_mmsghdr);
+        uint64_t m = vec + (uint64_t)i * stride;
         int extra = (i > 0 && (flags & LX_MSG_WAITFORONE)) ? LX_MSG_DONTWAIT : 0;
-        int64_t r = do_recvmsg(t, fd, m, flags & ~LX_MSG_WAITFORONE, extra);
+        int64_t r = do_recvmsg(t, fd, m, flags & ~LX_MSG_WAITFORONE, extra, compat);
         if (r < 0) { err = r; break; }
         uint32_t len = (uint32_t)r;
-        if (lkd_user_write(m + offsetof(struct lx_mmsghdr, msg_len), &len, sizeof len) < 0) { err = -LX_EFAULT; break; }
+        if (lkd_user_write(m + len_off, &len, sizeof len) < 0) { err = -LX_EFAULT; break; }
         /* do_recvmmsg: the timeout is only checked after a datagram arrived (man recvmmsg BUGS) */
         if (deadline >= 0 && lkd_host_mono_ns() >= deadline) { i++; break; }
     }
@@ -647,7 +778,8 @@ LKD_SYSCALL(recvmmsg)
         int64_t left = deadline - lkd_host_mono_ns();
         if (left < 0) left = 0;
         struct lx_timespec ts = { left / 1000000000, left % 1000000000 };
-        lkd_user_write(tsp, &ts, sizeof ts);
+        if (old32) lkd_ia32_write_ts32(tsp, &ts);
+        else lkd_user_write(tsp, &ts, sizeof ts);
     }
     if (i) return (int64_t)i;
     if (err == -LX_EAGAIN && (flags & LX_MSG_WAITFORONE)) return err;

@@ -155,6 +155,7 @@ void wait_note_host_child(pid_t host_pid, int32_t guest_pid);
 void wait_forget_host_children(void);       /* fork child: the parent's host children are not ours */
 void wait_vfork_parent(lkd_task *t, int32_t child_pid);
 void wait_rusage_now(struct lx_rusage *ru);
+int write_ia32_rusage(uint64_t gva, const struct lx_rusage *ru);
 
 /* ---- time.c ----------------------------------------------------------------------------------- */
 void itimers_fork_child(struct lkd_proc *p);
@@ -165,7 +166,7 @@ int64_t lx_clock_now_ns(int clk);           /* 0 .. 11 static clocks; -1 when un
 
 /* ---- exec.c ----------------------------------------------------------------------------------- */
 /* Pure helpers, exposed for unit tests. */
-enum { EXEC_KIND_ELF64 = 1, EXEC_KIND_SCRIPT = 2 };
+enum { EXEC_KIND_ELF64 = 1, EXEC_KIND_SCRIPT = 2, EXEC_KIND_ELF32 = 3 };
 int exec_classify(const unsigned char *buf, size_t n);  /* EXEC_KIND_* or -LX_ENOEXEC */
 /* Parse a "#!" line (buf holds the first n <= 256 bytes of the file). Fills interp and arg (arg[0] = 0
  * when absent). Returns 0 or -LX_ENOEXEC. Models fs/binfmt_script.c load_script(). */

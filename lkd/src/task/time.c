@@ -20,8 +20,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "sig.h"
 #include "task_priv.h"
+#include "ia32_abi.h"
 
 #define NSEC 1000000000ll
 
@@ -134,6 +136,10 @@ LKD_SYSCALL(clock_gettime)
     int e = clock_read(t, LKD_ARGI(0), &ns);
     if (e < 0) return e;
     struct lx_timespec ts = ts_of(ns);
+    if (rq->ia32_nr == 265) { /* i386 clock_gettime: 32-bit timespec */
+        struct lkd_ia32_timespec t32 = { (int32_t)ts.tv_sec, (int32_t)ts.tv_nsec };
+        return lkd_user_write(LKD_ARGP(1), &t32, sizeof t32) ? -LX_EFAULT : 0;
+    }
     return lkd_user_write(LKD_ARGP(1), &ts, sizeof ts) ? -LX_EFAULT : 0;
 }
 
@@ -164,7 +170,10 @@ LKD_SYSCALL(gettimeofday)
     if (LKD_ARGP(0)) {
         int64_t ns = lx_clock_now_ns(LX_CLOCK_REALTIME);
         struct lx_timeval tv = { ns / NSEC, (ns % NSEC) / 1000 };
-        if (lkd_user_write(LKD_ARGP(0), &tv, sizeof tv)) return -LX_EFAULT;
+        if (rq->ia32_nr) { /* i386 gettimeofday: 32-bit timeval */
+            struct lkd_ia32_timeval tv32 = { (int32_t)tv.tv_sec, (int32_t)tv.tv_usec };
+            if (lkd_user_write(LKD_ARGP(0), &tv32, sizeof tv32)) return -LX_EFAULT;
+        } else if (lkd_user_write(LKD_ARGP(0), &tv, sizeof tv)) return -LX_EFAULT;
     }
     if (LKD_ARGP(1)) {
         struct lx_timezone tz = { 0, 0 }; /* sys_tz: never set on a UTC system */
@@ -176,7 +185,12 @@ LKD_SYSCALL(gettimeofday)
 LKD_SYSCALL(time)
 {
     int64_t s = lx_clock_now_ns(LX_CLOCK_REALTIME) / NSEC;
-    if (LKD_ARGP(0) && lkd_user_write(LKD_ARGP(0), &s, sizeof s)) return -LX_EFAULT;
+    if (LKD_ARGP(0)) {
+        if (rq->ia32_nr) {
+            int32_t s32 = (int32_t)s;
+            if (lkd_user_write(LKD_ARGP(0), &s32, sizeof s32)) return -LX_EFAULT;
+        } else if (lkd_user_write(LKD_ARGP(0), &s, sizeof s)) return -LX_EFAULT;
+    }
     return s;
 }
 
@@ -290,14 +304,14 @@ static int sleep_until(lkd_task *t, int clk, int64_t deadline)
     }
 }
 
-static int64_t sleep_common(lkd_task *t, int clk, int64_t deadline, int abs, uint64_t rem_gva);
+static int64_t sleep_common(lkd_task *t, int clk, int64_t deadline, int abs, uint64_t rem_gva, int ia32);
 
 static int64_t sleep_restart(lkd_task *t)
 {
-    return sleep_common(t, (int)t->restart.arg[0], (int64_t)t->restart.arg[1], 0, t->restart.arg[2]);
+    return sleep_common(t, (int)t->restart.arg[0], (int64_t)t->restart.arg[1], 0, t->restart.arg[2], (int)t->restart.arg[3]);
 }
 
-static int64_t sleep_common(lkd_task *t, int clk, int64_t deadline, int abs, uint64_t rem_gva)
+static int64_t sleep_common(lkd_task *t, int clk, int64_t deadline, int abs, uint64_t rem_gva, int ia32)
 {
     int r = sleep_until(t, clk, deadline);
     if (r == 0) return 0;
@@ -309,23 +323,33 @@ static int64_t sleep_common(lkd_task *t, int clk, int64_t deadline, int abs, uin
     if (left <= 0) return 0;
     if (rem_gva) {
         struct lx_timespec ts = ts_of(left);
-        if (lkd_user_write(rem_gva, &ts, sizeof ts)) return -LX_EFAULT;
+        if (ia32) {
+            struct lkd_ia32_timespec t32 = { (int32_t)ts.tv_sec, (int32_t)ts.tv_nsec };
+            if (lkd_user_write(rem_gva, &t32, sizeof t32)) return -LX_EFAULT;
+        } else if (lkd_user_write(rem_gva, &ts, sizeof ts)) return -LX_EFAULT;
     }
     t->restart.fn = sleep_restart;
     t->restart.arg[0] = (uint64_t)clk;
     t->restart.arg[1] = (uint64_t)deadline;
     t->restart.arg[2] = rem_gva;
+    t->restart.arg[3] = (uint64_t)ia32;
     return -LX_ERESTART_RESTARTBLOCK;
 }
 
 LKD_SYSCALL(nanosleep)
 {
     struct lx_timespec ts;
-    if (lkd_user_read(LKD_ARGP(0), &ts, sizeof ts)) return -LX_EFAULT;
+    int ia32 = rq->ia32_nr != 0;
+    if (ia32) {
+        struct lkd_ia32_timespec t32;
+        if (lkd_user_read(LKD_ARGP(0), &t32, sizeof t32)) return -LX_EFAULT;
+        ts.tv_sec = t32.tv_sec;
+        ts.tv_nsec = t32.tv_nsec;
+    } else if (lkd_user_read(LKD_ARGP(0), &ts, sizeof ts)) return -LX_EFAULT;
     if (!ts_valid(&ts)) return -LX_EINVAL;
     int64_t now = lx_clock_now_ns(LX_CLOCK_MONOTONIC), d = ts_ns(&ts);
     int64_t deadline = d > INT64_MAX - now ? INT64_MAX : now + d;
-    return sleep_common(t, LX_CLOCK_MONOTONIC, deadline, 0, LKD_ARGP(1));
+    return sleep_common(t, LX_CLOCK_MONOTONIC, deadline, 0, LKD_ARGP(1), ia32);
 }
 
 LKD_SYSCALL(clock_nanosleep)
@@ -352,12 +376,13 @@ LKD_SYSCALL(clock_nanosleep)
         return -LX_EINVAL;
     }
     struct lx_timespec ts;
-    if (lkd_user_read(LKD_ARGP(2), &ts, sizeof ts)) return -LX_EFAULT;
+    int old32 = rq->ia32_nr == 267; /* clock_nanosleep with old_timespec32; 407 is clock_nanosleep_time64 */
+    if (old32 ? lkd_ia32_read_ts32(LKD_ARGP(2), &ts) : lkd_read_ts64(LKD_ARGP(2), &ts, rq->ia32_nr != 0)) return -LX_EFAULT;
     if (!ts_valid(&ts)) return -LX_EINVAL;
     int abs = (flags & LX_TIMER_ABSTIME) != 0;
     int64_t d = ts_ns(&ts), now = lx_clock_now_ns(clk);
     int64_t deadline = abs ? d : (d > INT64_MAX - now ? INT64_MAX : now + d);
-    return sleep_common(t, clk, deadline, abs, abs ? 0 : LKD_ARGP(3));
+    return sleep_common(t, clk, deadline, abs, abs ? 0 : LKD_ARGP(3), old32);
 }
 
 /* ---- Interval timers -------------------------------------------------------------------------------- */

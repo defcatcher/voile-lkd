@@ -17,6 +17,7 @@ struct LoadedElf {
   uint64_t LowAddr {};  // lowest mapped guest address
   uint64_t HighAddr {}; // end of the highest mapped segment (page rounded), initial program break
   bool IsDyn {};
+  bool Is32 {};
   std::string Path;
 };
 
@@ -25,6 +26,9 @@ struct ElfLoadOptions {
   uint64_t DynBase {};
   bool Verbose {};
 };
+
+// ELF class of a file (ELFCLASS32 or ELFCLASS64), or 0 when it is not an ELF file.
+int ReadElfClass(const std::string& Path);
 
 // Returns true on success. On failure Err describes the precise reason.
 bool LoadElf(const std::string& Path, GuestMemory& Mem, const ElfLoadOptions& Opt, LoadedElf* Out, std::string* Err);

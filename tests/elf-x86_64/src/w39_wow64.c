@@ -4,7 +4,7 @@
 // and int $0x80 set_thread_area from 64-bit code, which gives each thread's 32-bit TEB a GDT TLS selector for %fs
 // (alloc_fs_sel), with the checks of arch/x86/kernel/tls.c. Also get_thread_area, an entry cleared, the reload of a
 // segment register that holds the changed entry, the entry kept by a forked child and gone after an execve
-// (flush_thread), and SIGSEGV for any other int $0x80, as on a kernel without IA32 emulation.
+// (flush_thread), and int $0x80 getpid from 64-bit code, which returns the pid when Linux IA32 emulation is on.
 // Then the mov to %fs Wine makes in 64-bit code before each return to 32-bit code, from a register (ntdll's dispatcher
 // returns) and from 0x90(%r13) (wow64cpu's reset path), after which the 32-bit code reads its TEB without loading %fs
 // itself, and the rules of such loads in 64-bit mode: the base is the descriptor's, zero-extended, a read gives the
@@ -275,9 +275,10 @@ static int run(void) {
   check64("get_thread_area: the cleared entry reads back empty", ((u64)desc.base_addr << 32) | desc.flags, 0x28);
   check64("an entry outside 12 to 14 is EINVAL", (u64)(i64)set_area(11, (u32)(u64)&teb_a, 0x41), (u64)-22);
 
-  int80(IA32_getpid, 0);
-  checkb("int $0x80 getpid: SIGSEGV at the int, #GP with IDT vector 0x80 (no IA32 emulation)",
-         last_sig == SIGSEGV_ && last_rip == (u64)i80_at && last_trapno == 13 && last_err == 0x402);
+  u64 normal_pid = (u64)sys0(SYS_getpid);
+  i32 ia32_pid = int80(IA32_getpid, 0);
+  checkb("int $0x80 getpid returns the same pid as syscall getpid",
+         last_sig == 0 && normal_pid > 0 && (u64)(u32)ia32_pid == normal_pid);
 
   // The loads Wine's 64-bit code makes before returning to 32-bit code, inline in FEXCore.
   set_area((u32)-1, (u32)(u64)&teb_a, 0x41);

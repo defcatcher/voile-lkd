@@ -43,10 +43,11 @@ static int shared_fits(const mm_vma *v, uint64_t from, uint64_t len)
     return off + len <= v->bk->obj_size;
 }
 
-static int expandable(lkd_mm *mm, const mm_vma *v, uint64_t delta)
+static int expandable(lkd_mm *mm, const mm_vma *v, uint64_t delta, int addr32)
 {
     uint64_t end = v->end + delta;
     if (end < v->end || end > mm_win.g_hi) return 0;
+    if (addr32 && end > mm_win.g_lo + LX_TASK32_LIMIT) return 0;
     mm_vma *n = vt_first_end_after(&mm->vt, v->end);
     if (n && n->start < end) return 0;
     if (v->vflags & VF_HOSTSHARED) {
@@ -225,8 +226,10 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
 static int64_t remap_to(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len, uint64_t nw, uint64_t new_len,
                         uint64_t flags, struct mm_inval *iv)
 {
+    int addr32 = mm_addr32(t);
     if (nw & (GP - 1)) return -LX_EINVAL;
     if (new_len > mm_win.g_hi - mm_win.g_lo || nw < mm_win.g_lo || nw > mm_win.g_hi - new_len) return -LX_EINVAL;
+    if (addr32 && (new_len > LX_TASK32_LIMIT || nw > mm_win.g_lo + LX_TASK32_LIMIT - new_len)) return -LX_EINVAL;
     if (addr + old_len > nw && nw + new_len > addr) return -LX_EINVAL;
     /* (map_count + 2) >= sysctl_max_map_count - 3: the unmaps below may add one VMA each, then move_vma wants
      * four free slots */
@@ -245,7 +248,7 @@ static int64_t remap_to(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len
     if (!(flags & LX_MREMAP_FIXED)) {
         int64_t err;
         uint64_t pg = hs ? addr : (v->bk ? v->pgoff + v->bk->hbias + (addr - v->start) : addr);
-        nw = mm_get_unmapped(mm, nw, new_len, pg, 0, hs, !hs, &err);
+        nw = mm_get_unmapped(mm, nw, new_len, pg, 0, hs, !hs, addr32, &err);
         if (err) return err;
     }
     return move_vma(t, mm, v, addr, old_len, new_len, nw, flags, iv);
@@ -254,6 +257,7 @@ static int64_t remap_to(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len
 int64_t lkd_mm_remap_task(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len, uint64_t new_len,
                           uint64_t flags, uint64_t new_addr)
 {
+    int addr32 = mm_addr32(t);
     if (flags & ~(uint64_t)(LX_MREMAP_FIXED | LX_MREMAP_MAYMOVE | LX_MREMAP_DONTUNMAP)) return -LX_EINVAL;
     if ((flags & LX_MREMAP_FIXED) && !(flags & LX_MREMAP_MAYMOVE)) return -LX_EINVAL;
     if ((flags & LX_MREMAP_DONTUNMAP) && (!(flags & LX_MREMAP_MAYMOVE) || old_len != new_len)) return -LX_EINVAL;
@@ -280,7 +284,7 @@ int64_t lkd_mm_remap_task(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_l
     }
     v = to_resize(t, mm, addr, old_len, new_len, flags, &r);
     if (!v) { ret = r; goto out; }
-    if (old_len == v->end - addr && expandable(mm, v, new_len - old_len)) {
+    if (old_len == v->end - addr && expandable(mm, v, new_len - old_len, addr32)) {
         r = expand(mm, v, new_len - old_len, &iv);
         ret = r ? r : (int64_t)addr;
         goto out;
@@ -290,7 +294,7 @@ int64_t lkd_mm_remap_task(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_l
         int hs = (v->vflags & VF_HOSTSHARED) != 0;
         int64_t err;
         uint64_t pg = hs ? addr : (v->bk ? v->pgoff + v->bk->hbias + (addr - v->start) : addr); /* congruent with addr */
-        uint64_t nw = mm_get_unmapped(mm, 0, new_len, pg, 0, hs, 1, &err);
+        uint64_t nw = mm_get_unmapped(mm, 0, new_len, pg, 0, hs, 1, addr32, &err);
         if (err) { ret = err; goto out; }
         ret = move_vma(t, mm, v, addr, old_len, new_len, nw, flags, &iv);
     }

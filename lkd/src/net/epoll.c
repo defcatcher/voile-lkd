@@ -26,6 +26,7 @@
 #include <sys/event.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "net_priv.h"
 
 #define EP_MAX_NESTS 4                       /* EP_MAX_NESTS */
@@ -584,7 +585,7 @@ LKD_SYSCALL(epoll_pwait2)
     uint64_t tsp = LKD_ARGP(3);
     if (tsp) {
         struct lx_timespec ts;
-        if (lkd_user_read(tsp, &ts, sizeof ts) < 0) return -LX_EFAULT;
+        if (lkd_read_ts64(tsp, &ts, rq->ia32_nr != 0) < 0) return -LX_EFAULT;
         if (!net_ts_valid(&ts)) return -LX_EINVAL;
         deadline = (ts.tv_sec == 0 && ts.tv_nsec == 0) ? 0 : net_deadline_from_ts(&ts);
     }

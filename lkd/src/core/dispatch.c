@@ -140,7 +140,9 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
     atomic_store(&t->cur_nr, (int64_t)rq.nr);
     memcpy(t->cur_args, rq.a, sizeof t->cur_args);
 
-    int traced = (atomic_load(&t->ptrace.flags) & LKD_PT_SYSCALL_TRACE) != 0;
+    /* an int $0x80 call made its entry stop before the engine translated it (lkd_ptrace_int80_enter) */
+    int traced = (atomic_load(&t->ptrace.flags) & LKD_PT_SYSCALL_TRACE) != 0 && !t->int80_done;
+    t->int80_done = 0;
     int skipped = 0;
     if (traced) {
         int64_t skip_ret = 0;
@@ -175,5 +177,19 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
     atomic_store(&t->cur_nr, -1);
     lkd_mm_guard_close_all(); /* guarded host pages opened for this call's copies (src/mm/watch.c) */
     *rax = ret;
+    return disp;
+}
+
+/* Wine turns Syscall User Dispatch on for every thread, and a 32-bit launcher issues int $0x80 from its own image;
+ * Linux would dispatch it, this is a deliberate deviation until Wine handles it. */
+lkd_disp lkd_syscall_int80(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
+{
+    int saved = t->sud_on;
+    t->sud_on = 0;
+    int saved_ia32 = t->ia32_call;
+    t->ia32_call = 1;
+    lkd_disp disp = lkd_syscall(t, in, rax);
+    t->ia32_call = saved_ia32;
+    t->sud_on = saved;
     return disp;
 }

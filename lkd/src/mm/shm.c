@@ -306,7 +306,7 @@ LKD_SYSCALL(shmat)
         else r = 0;
     } else {
         int64_t err;
-        addr = mm_get_unmapped(mm, 0, len, 0, 0, 1, 0, &err);
+        addr = mm_get_unmapped(mm, 0, len, 0, 0, 1, 0, mm_addr32(t), &err);
         r = err;
     }
     if (!r) {

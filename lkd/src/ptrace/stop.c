@@ -92,8 +92,45 @@ void pt_requeue_signal(lkd_task *t, int sig)
  * pt_regs: at entry rax = -ENOSYS and orig_rax = number; rcx and r11 hold the return rip and rflags that
  * the SYSCALL instruction saved; at exit rax is the result. After execve the context is new and rcx/r11
  * are not those (the kernel returns by IRET). The engine's registers are only the base. */
-static void patch_view(const struct pt_stop_req *rq, lkd_regs *r)
+static int is_exec(const struct pt_stop_req *rq)
 {
+    return (rq->kind == PK_EVENT && (rq->code >> 8) == LX_PTRACE_EVENT_EXEC) ||
+           (rq->kind == PK_SYS_EXIT && rq->ctx_replaced && (rq->nr == LKD_NR_execve || rq->nr == LKD_NR_execveat));
+}
+
+/* int $0x80: orig_rax is already the i386 number the engine holds, and the instruction saves neither RCX
+ * nor R11. */
+static void patch_view_ia32(const struct pt_stop_req *rq, lkd_regs *r)
+{
+    switch (rq->kind) {
+    case PK_SYS_ENTRY:
+        r->rax = (uint64_t)-(int64_t)LX_ENOSYS;
+        break;
+    case PK_SYS_EXIT:
+        if (!(rq->ctx_replaced && rq->nr == LKD_NR_rt_sigreturn)) {
+            /* _llseek returns 0: the engine writes the offset out after the call */
+            r->rax = (r->orig_rax == 140 && rq->ret >= 0) ? 0 : (uint64_t)rq->ret;
+        }
+        break;
+    case PK_EVENT:
+        if (rq->nr >= 0) r->rax = (uint64_t)-(int64_t)LX_ENOSYS;
+        break;
+    case PK_SIGNAL:
+        if (rq->si && (rq->si->si_code > 0 || rq->si->si_code == LX_SI_KERNEL)) r->orig_rax = (uint64_t)-1;
+        break;
+    default:
+        break;
+    }
+}
+
+static void patch_view(const lkd_task *t, const struct pt_stop_req *rq, lkd_regs *r)
+{
+    if (is_exec(rq) && (r->cs & 0xffff) == 0x23) { /* set_personality_ia32(): orig_ax = the ia32 execve */
+        r->orig_rax = rq->nr == LKD_NR_execveat ? 358 : 11;
+        if (rq->kind == PK_SYS_EXIT) r->rax = (uint64_t)rq->ret;
+        return;
+    }
+    if (t->ia32_call && !is_exec(rq)) { patch_view_ia32(rq, r); return; }
     switch (rq->kind) {
     case PK_SYS_ENTRY:
         r->orig_rax = (uint64_t)rq->nr;
@@ -147,6 +184,7 @@ static void apply_resume(lkd_task *t, struct pt_local *L, const struct pt_resume
                          uint64_t mask, int mask_dirty)
 {
     const lkd_engine_ops *ops = lkd_engine();
+    if (r->tls_changed && ops->set_tls) (void)ops->set_tls(t, r->tls); /* before the registers, which win */
     if (r->regs_changed) (void)ops->set_regs(t, &r->regs);
     if (xs_dirty) (void)ops->set_fp(t, LKD_FP_XSAVE, xs, xs_len);
     if (fx_dirty) (void)ops->set_fp(t, LKD_FP_FXSAVE, fx, 512);
@@ -175,7 +213,11 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
     lkd_regs r;
     memset(&r, 0, sizeof r);
     int regs_ok = ops->get_regs(t, &r) == 0;
-    if (regs_ok) patch_view(rq, &r);
+    if (regs_ok) patch_view(t, rq, &r);
+    uint32_t compat = is_exec(rq) ? (r.cs & 0xffff) == 0x23 : t->ia32_call != 0;
+    struct lx_user_desc tls[PT_TLS_ENTRIES];
+    memset(tls, 0, sizeof tls);
+    int tls_ok = ops->get_tls && ops->get_tls(t, tls) == 0;
     uint8_t *xs = malloc(PT_XS_MAX);
     if (!xs) return 0;
     memset(xs, 0, PT_XS_MAX);
@@ -210,6 +252,10 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
     s->msg = rq->msg;
     s->why = (uint32_t)rq->why;
     s->sys_nr = rq->nr;
+    s->compat = compat;
+    s->tls_ok = (uint32_t)tls_ok;
+    s->tls_dirty = 0;
+    memcpy(s->tls, tls, sizeof s->tls);
     s->tgid = t->proc->pid;
     s->tracee_host = getpid();
     s->uid = t->proc->cred.uid;
@@ -290,6 +336,7 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
             out->detached = detached;
             if (s->gen == gen && s->tid == t->tid) {
                 if (s->regs_dirty) { out->regs_changed = 1; out->regs = s->regs; s->regs_dirty = 0; }
+                if (s->tls_dirty) { out->tls_changed = 1; memcpy(out->tls, s->tls, sizeof out->tls); s->tls_dirty = 0; }
                 if (s->si_dirty) { out->si_changed = 1; out->si = s->si; s->si_dirty = 0; }
                 int want_xs = s->xs_dirty || (s->fx_dirty && s->xs_ok); /* one coherent image */
                 if (s->fx_dirty) {
@@ -364,7 +411,7 @@ int lkd_ptrace_syscall_enter(lkd_task *t, lkd_sysreq *rq, int64_t *skip_ret)
         rq->a[0] = rs.regs.rdi; rq->a[1] = rs.regs.rsi; rq->a[2] = rs.regs.rdx;
         rq->a[3] = rs.regs.r10; rq->a[4] = rs.regs.r8; rq->a[5] = rs.regs.r9;
     }
-    if ((int64_t)rq->nr == -1 || rs.mode == PM_SYSEMU) {
+    if ((int32_t)rq->nr == -1 || rs.mode == PM_SYSEMU) { /* the number is an int in do_syscall_* */
         /* orig_ax = -1, or SYSEMU: the syscall is skipped and the result is what the tracer left in rax */
         *skip_ret = rs.regs_changed ? (int64_t)rs.regs.rax : -(int64_t)LX_ENOSYS;
         return 1;
@@ -394,6 +441,40 @@ void lkd_ptrace_syscall_exit(lkd_task *t, int64_t *ret)
     if (r <= 0) return; /* a kill is seen by the caller through LKD_TF_FATAL at its safe point */
     if (rs.sig) pt_requeue_signal(t, rs.sig);
     if (rs.regs_changed) *ret = (int64_t)rs.regs.rax;
+}
+
+/* syscall_trace_enter() for int $0x80: the stop comes before the number is translated, so that a tracer
+ * that rewrites orig_eax or the argument registers changes which call runs (lkd.h). */
+int lkd_ptrace_int80_enter(lkd_task *t, int64_t *ret)
+{
+    if (!(atomic_load(&t->ptrace.flags) & LKD_PT_SYSCALL_TRACE)) return 0;
+    lkd_regs r;
+    memset(&r, 0, sizeof r);
+    if (lkd_engine()->get_regs(t, &r) != 0) return 0;
+    lkd_sysreq rq;
+    memset(&rq, 0, sizeof rq);
+    rq.nr = r.orig_rax;
+    int saved = t->ia32_call;
+    t->ia32_call = 1;
+    atomic_store(&t->cur_nr, (int64_t)rq.nr);
+    int e = lkd_ptrace_syscall_enter(t, &rq, ret);
+    atomic_store(&t->cur_nr, -1);
+    t->ia32_call = saved;
+    if (e < 0) return -1;
+    t->int80_done = 1;
+    return e > 0 ? 2 : 1;
+}
+
+void lkd_ptrace_int80_exit(lkd_task *t, int64_t *ret)
+{
+    t->int80_done = 0;
+    if (!(atomic_load(&t->ptrace.flags) & LKD_PT_SYSCALL_TRACE)) return;
+    int saved = t->ia32_call;
+    t->ia32_call = 1;
+    atomic_store(&t->cur_nr, 0); /* "inside a system call"; the view keeps the engine's i386 number */
+    lkd_ptrace_syscall_exit(t, ret);
+    atomic_store(&t->cur_nr, -1);
+    t->ia32_call = saved;
 }
 
 void lkd_ptrace_syscall_exit_replaced(lkd_task *t)

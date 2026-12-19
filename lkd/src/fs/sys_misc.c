@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "fs_priv.h"
+#include "ia32_abi.h"
 
 int fs_memfd_fallocate(lkd_fdobj *o, int mode, int64_t off, int64_t len);
 
@@ -106,10 +107,19 @@ static int32_t host_pid_to_guest(pid_t hp)
     return g;
 }
 
-static int64_t do_lock(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg)
+static int64_t do_lock(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg, int ia32)
 {
     struct lx_flock lf;
-    if (lkd_user_read(arg, &lf, sizeof lf) < 0) return -LX_EFAULT;
+    memset(&lf, 0, sizeof lf);
+    if (ia32) {
+        struct lkd_ia32_flock64 a;
+        if (lkd_user_read(arg, &a, sizeof a) < 0) return -LX_EFAULT;
+        lf.l_type = a.l_type;
+        lf.l_whence = a.l_whence;
+        lf.l_start = a.l_start;
+        lf.l_len = a.l_len;
+        lf.l_pid = a.l_pid;
+    } else if (lkd_user_read(arg, &lf, sizeof lf) < 0) return -LX_EFAULT;
     if (o->host_fd < 0) return -LX_EBADF;
     int ofd = cmd == LX_F_OFD_GETLK || cmd == LX_F_OFD_SETLK || cmd == LX_F_OFD_SETLKW;
     if (ofd && lf.l_pid != 0) return -LX_EINVAL;
@@ -151,7 +161,16 @@ static int64_t do_lock(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg)
             lf.l_len = hf.l_len;
             lf.l_pid = ofd ? -1 : host_pid_to_guest(hf.l_pid);
         }
-        if (lkd_user_write(arg, &lf, sizeof lf) < 0) return -LX_EFAULT;
+        if (ia32) {
+            struct lkd_ia32_flock64 a;
+            memset(&a, 0, sizeof a);
+            a.l_type = lf.l_type;
+            a.l_whence = lf.l_whence;
+            a.l_start = lf.l_start;
+            a.l_len = lf.l_len;
+            a.l_pid = lf.l_pid;
+            if (lkd_user_write(arg, &a, sizeof a) < 0) return -LX_EFAULT;
+        } else if (lkd_user_write(arg, &lf, sizeof lf) < 0) return -LX_EFAULT;
     }
     return 0;
 }
@@ -205,7 +224,7 @@ LKD_SYSCALL(fcntl)
         break;
     case LX_F_GETLK: case LX_F_SETLK: case LX_F_SETLKW:
     case LX_F_OFD_GETLK: case LX_F_OFD_SETLK: case LX_F_OFD_SETLKW:
-        r = do_lock(t, o, cmd, arg);
+        r = do_lock(t, o, cmd, arg, rq->ia32_nr != 0);
         break;
     case LX_F_GETOWN: r = side_rw(o, 0, 0, 0); break;
     case LX_F_SETOWN: r = side_rw(o, 0, 1, (int32_t)arg); if (r >= 0) { side_rw(o, 2, 1, 0); r = 0; } break;

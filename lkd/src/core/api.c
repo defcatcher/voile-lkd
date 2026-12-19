@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include "core_priv.h"
+#include "fd.h"
 #include "task.h"
 
 static lkd_engine_ops g_ops;
@@ -79,6 +80,9 @@ void lkd_exec_image_free(lkd_exec_image *img)
     free(img->guest_path);
     free(img->host_path);
     free(img->original_path);
+    free(img->interp_path);
+    if (img->exe) lkd_fdobj_put(img->exe);
+    if (img->interp) lkd_fdobj_put(img->interp);
     if (img->argv) { for (char **p = img->argv; *p; p++) free(*p); free(img->argv); }
     if (img->envp) { for (char **p = img->envp; *p; p++) free(*p); free(img->envp); }
     if (img->host_fd >= 0) close(img->host_fd);

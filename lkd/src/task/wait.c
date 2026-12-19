@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "ptrace.h"
 #include "sig.h"
 #include "task_priv.h"
@@ -474,6 +475,20 @@ static int64_t do_wait(lkd_task *t, struct wsel *s, struct wres *res)
 #define WAIT4_OK (LX_WNOHANG | LX_WUNTRACED | LX_WCONTINUED | LX_WNOTHREAD | LX_WCLONE | LX_WALL)
 #define WAITID_OK (LX_WNOHANG | LX_WNOWAIT | LX_WEXITED | LX_WSTOPPED | LX_WCONTINUED | LX_WNOTHREAD | LX_WCLONE | LX_WALL)
 
+/* Shared compat layout for getrusage, wait4 and waitid. */
+int write_ia32_rusage(uint64_t gva, const struct lx_rusage *ru)
+{
+    struct lkd_ia32_rusage c = {
+        { (int32_t)ru->ru_utime.tv_sec, (int32_t)ru->ru_utime.tv_usec },
+        { (int32_t)ru->ru_stime.tv_sec, (int32_t)ru->ru_stime.tv_usec },
+        { (int32_t)ru->ru_maxrss, (int32_t)ru->ru_ixrss, (int32_t)ru->ru_idrss, (int32_t)ru->ru_isrss,
+          (int32_t)ru->ru_minflt, (int32_t)ru->ru_majflt, (int32_t)ru->ru_nswap, (int32_t)ru->ru_inblock,
+          (int32_t)ru->ru_oublock, (int32_t)ru->ru_msgsnd, (int32_t)ru->ru_msgrcv, (int32_t)ru->ru_nsignals,
+          (int32_t)ru->ru_nvcsw, (int32_t)ru->ru_nivcsw }
+    };
+    return lkd_user_write(gva, &c, sizeof c) ? -LX_EFAULT : 0;
+}
+
 LKD_SYSCALL(wait4)
 {
     int32_t upid = LKD_ARGI(0);
@@ -488,7 +503,9 @@ LKD_SYSCALL(wait4)
     int64_t r = do_wait(t, &s, &res);
     if (r <= 0) return r;
     if (LKD_ARGP(1) && lkd_user_write(LKD_ARGP(1), &res.status, sizeof res.status)) return -LX_EFAULT;
-    if (LKD_ARGP(3) && lkd_user_write(LKD_ARGP(3), &res.ru, sizeof res.ru)) return -LX_EFAULT;
+    if (LKD_ARGP(3) && rq->ia32_nr) {
+        if (write_ia32_rusage(LKD_ARGP(3), &res.ru)) return -LX_EFAULT;
+    } else if (LKD_ARGP(3) && lkd_user_write(LKD_ARGP(3), &res.ru, sizeof res.ru)) return -LX_EFAULT;
     return res.pid;
 }
 
@@ -517,7 +534,9 @@ LKD_SYSCALL(waitid)
     memset(&res, 0, sizeof res);
     int64_t r = do_wait(t, &s, &res);
     if (r < 0) return r;
-    if (r > 0 && LKD_ARGP(4) && lkd_user_write(LKD_ARGP(4), &res.ru, sizeof res.ru)) return -LX_EFAULT;
+    if (r > 0 && LKD_ARGP(4) && rq->ia32_nr) {
+        if (write_ia32_rusage(LKD_ARGP(4), &res.ru)) return -LX_EFAULT;
+    } else if (r > 0 && LKD_ARGP(4) && lkd_user_write(LKD_ARGP(4), &res.ru, sizeof res.ru)) return -LX_EFAULT;
     if (!infop) return 0;
     /* SYSCALL_DEFINE5(waitid): with nothing to report (WNOHANG) the fields are written as zero */
     struct lx_siginfo si;
@@ -530,6 +549,10 @@ LKD_SYSCALL(waitid)
         si.u.chld.status = res.si_status;
     }
     /* the kernel writes signo, errno, code, pid, uid, status only (16 + 12 bytes) */
+    if (rq->ia32_nr) { /* COMPAT_SYSCALL_DEFINE5(waitid): signo, errno, code, pid, uid, status; no padding */
+        int32_t c[6] = { si.si_signo, 0, si.si_code, si.u.chld.pid, (int32_t)si.u.chld.uid, si.u.chld.status };
+        return lkd_user_write(infop, c, sizeof c) ? -LX_EFAULT : 0;
+    }
     if (lkd_user_write(infop, &si, 16 + 12)) return -LX_EFAULT;
     return 0;
 }

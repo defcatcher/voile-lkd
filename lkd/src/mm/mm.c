@@ -955,12 +955,17 @@ static int hint_free(lkd_mm *mm, uint64_t a, uint64_t len, int hostshared, uint6
 
 /* get_unmapped_area for a non-fixed mapping (arch/x86/kernel/sys_x86_64.c, mm/mmap.c). */
 uint64_t mm_get_unmapped(lkd_mm *mm, uint64_t hint, uint64_t len, uint64_t pgoff, uint32_t lxflags,
-                         int hostshared, int filemap, int64_t *err)
+                         int hostshared, int filemap, int addr32, int64_t *err)
 {
     uint64_t lo = mm_win.g_lo, hi = mm_win.g_hi;
     *err = 0;
+    if (addr32) {
+        uint64_t top32 = lo + LX_TASK32_LIMIT;
+        if (hi > top32) hi = top32;
+    }
     if (len > hi - lo) { *err = -LX_ENOMEM; return 0; }
-    if (lxflags & LX_MAP_32BIT) {
+    /* MAP_32BIT is ignored for 32-bit and int $0x80 calls (!in_32bit_syscall() in find_start_end): they get all 4 GiB. */
+    if ((lxflags & LX_MAP_32BIT) && !addr32) {
         uint64_t b = lo + 0x40000000ull, e = lo + 0x80000000ull;
         if (e > hi) e = hi;
         if (len > e - lo) { *err = -LX_ENOMEM; return 0; }
@@ -978,17 +983,22 @@ uint64_t mm_get_unmapped(lkd_mm *mm, uint64_t hint, uint64_t len, uint64_t pgoff
     }
     uint64_t low = lo + GP;
     if (lxflags & 0x80 /* MAP_ABOVE4G */) low = lo + (4ull << 30);
+    uint64_t top = mm->mmap_base < hi ? mm->mmap_base : hi;
+    if (addr32 == MM_ADDR32_TASK && top > lo + LX_MMAP32_BASE) top = lo + LX_MMAP32_BASE;
+    /* A 64-bit process calling mmap through int $0x80 gets an address below 2 GiB, so that it stays positive if the
+     * caller sign-extends eax. Linux places it in the compat mmap area up to 0xF7FFE000: only the placement differs. */
+    if (addr32 == MM_ADDR32_CALL && top > lo + (2ull << 30)) top = lo + (2ull << 30);
     uint64_t a = 0;
     if (!filemap && !hostshared && (len & ((2ull << 20) - 1)) == 0) {
         /* Larger anonymous mappings are THP aligned (thp_get_unmapped_area_vmflags, mm/huge_memory.c). */
         uint64_t size = 2ull << 20;
-        uint64_t r = search_any(mm, len + size, low, mm->mmap_base, 1, 0, 0, 0);
+        uint64_t r = search_any(mm, len + size, low, top, 1, 0, 0, 0);
         if (r) {
             uint64_t off_sub = (0 - r) & (size - 1);
             a = off_sub ? r + off_sub : r + size;
         }
     }
-    if (!a) a = search_any(mm, len, low, mm->mmap_base, 1, hostshared, filemap, pgoff);
+    if (!a) a = search_any(mm, len, low, top, 1, hostshared, filemap, pgoff);
     if (!a) a = search_any(mm, len, HP_UP(lo + (hi - lo) / 3), hi, 0, hostshared, filemap, pgoff); /* bottom-up fallback */
     if (!a) *err = -LX_ENOMEM;
     return a;

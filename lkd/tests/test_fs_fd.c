@@ -254,6 +254,27 @@ LT_TEST(status_flags)
     SC(T, close, p);
 }
 
+/* Opening and closing descriptors many times must not grow the host fd table. */
+static int count_host_fds(void)
+{
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++)
+        if (fcntl(fd, F_GETFD) >= 0) n++;
+    return n;
+}
+LT_TEST(host_fds_do_not_grow)
+{
+    int before = count_host_fds();
+    int guest_before = lkd_fd_count(T);
+    for (int i = 0; i < 1000; i++) {
+        int64_t fd = gopen(T, "/f1", LX_O_RDONLY);
+        if (fd < 0) break;
+        if (SC(T, close, fd) != 0) break;
+    }
+    LT_EQ(lkd_fd_count(T), guest_before);
+    LT_EQ(count_host_fds(), before);
+}
+
 int main(void)
 {
     make_tmpdir(ROOT, sizeof ROOT, "fd");
@@ -271,6 +292,7 @@ int main(void)
     LT_RUN(fork_shares_offset);
     LT_RUN(record_locks);
     LT_RUN(status_flags);
+    LT_RUN(host_fds_do_not_grow);
     rm_rf(ROOT);
     return lt_finish();
 }

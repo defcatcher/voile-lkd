@@ -62,6 +62,7 @@ int lkd_fault_try_recover(void *ucontext);
 
 typedef struct lkd_task lkd_task; /* one guest thread; opaque here, see src/include/task.h */
 struct lkd_exec_image;
+struct lkd_fdobj;
 
 typedef struct lx_user_regs lkd_regs; /* struct user_regs_struct: 27 words, order of ptrace GETREGS */
 
@@ -69,6 +70,10 @@ typedef struct lx_user_regs lkd_regs; /* struct user_regs_struct: 27 words, orde
 typedef struct lkd_sysreq {
     uint64_t nr;
     uint64_t a[6];
+    /* Original i386 number when the call entered through int $0x80, 0 for a 64-bit syscall.
+     * LKD handlers use it to pick the i386 structure layouts for that entry. */
+    uint32_t ia32_nr;
+    uint32_t _pad;
 } lkd_sysreq;
 
 typedef enum lkd_disp {
@@ -95,6 +100,10 @@ typedef struct lkd_delivery {
     int use_altstack;         /* build the frame on the alternate signal stack */
     struct lx_stack_t altstack; /* task sigaltstack with ss_flags computed for uc_stack */
 } lkd_delivery;
+
+/* Set by LKD in lkd_delivery.flags (SA_IA32_ABI of the kernel): the handler was registered through int $0x80, so
+ * frame_build pushes an i386 frame and enters the handler in 32-bit mode. Never visible to the guest. */
+#define LKD_SA_IA32_ABI 0x02000000u
 
 /* FP state kinds for ops->get_fp / set_fp. */
 enum { LKD_FP_FXSAVE = 1, /* 512 bytes, struct lx_user_fpregs (NT_PRFPREG) */
@@ -169,6 +178,12 @@ typedef struct lkd_engine_ops {
      * would (registers set, RIP left after the syscall instruction): no signal is sent and lkd_syscall
      * returns LKD_CONTEXT_REPLACED. Return 0 to have SIGSYS sent. [owner] */
     int (*sud_shortcut)(lkd_task *t, uint64_t nr);
+
+    /* Optional (NULL = ptrace thread-area requests answer EIO): the three TLS entries of t's GDT, as
+     * get_thread_area reports them, and set_tls_desc() plus the segment reload for them. Same rules as
+     * get_regs. */
+    int (*get_tls)(lkd_task *t, struct lx_user_desc out[3]);
+    int (*set_tls)(lkd_task *t, const struct lx_user_desc in[3]);
 } lkd_engine_ops;
 
 /* ---- 4. Setup --------------------------------------------------------------------------------- */
@@ -241,6 +256,17 @@ int32_t lkd_task_pid(const lkd_task *t);   /* tgid */
  * (the tracer may change the registers; LKD re-reads them through ops->get_regs). */
 lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *rq, int64_t *rax);
 
+/* Wine turns Syscall User Dispatch on for every thread, and a 32-bit launcher issues int $0x80 from its own image;
+ * Linux would dispatch it, this is a deliberate deviation until Wine handles it. */
+lkd_disp lkd_syscall_int80(lkd_task *t, const lkd_sysreq *rq, int64_t *rax);
+
+/* ptrace around int $0x80. The engine calls enter BEFORE it translates the i386 call, with RIP already past
+ * the instruction and orig_rax holding the i386 number. Returns 0: not traced; 1: the task stopped, so
+ * re-read the number (orig_rax) and the argument registers; 2: the tracer skipped the call, *ret is its
+ * result; -1: the task has to die. exit is for a call that ends without lkd_syscall_int80. */
+int lkd_ptrace_int80_enter(lkd_task *t, int64_t *ret);
+void lkd_ptrace_int80_exit(lkd_task *t, int64_t *ret);
+
 /* ---- 6. Signals ------------------------------------------------------------------------------- */
 
 /* Cheap check, ANY, lock-free: nonzero if a signal may be deliverable to t or t must die. The engine
@@ -302,12 +328,16 @@ typedef struct lkd_exec_image {
     char *guest_path;     /* resolved guest path of the file to load (the script interpreter for #!) */
     char *host_path;      /* host path of the same file */
     int host_fd;          /* read-only host fd of the file, >= 0, CLOEXEC; closed by lkd_exec_image_free */
+    struct lkd_fdobj *exe; /* the open executable object; reference released by lkd_exec_image_free */
     int argc;
     char **argv;          /* NULL-terminated copies in host memory, after #! and execveat handling */
     char **envp;
     int interp_depth;     /* number of #! levels followed (limit 5, like Linux) */
     int set_uid_ignored;  /* 1 if the file had a set-id bit that LKD ignores (documented, never faked) */
+    int is_32bit;         /* 1 when the image is ELFCLASS32: its address space stays below 4 GiB */
     char *original_path;  /* the path as given to execve, for AT_EXECFN */
+    struct lkd_fdobj *interp; /* the open PT_INTERP object, NULL when none; reference released by lkd_exec_image_free */
+    char *interp_path;    /* guest path of PT_INTERP or NULL */
 } lkd_exec_image;
 
 /* Resolve path through the vfs, check execute permission, follow #! scripts, copy argv and envp.
@@ -327,6 +357,17 @@ void lkd_exec_commit(lkd_task *t, const lkd_exec_image *img);
 void lkd_exec_finish(lkd_task *t);
 
 void lkd_exec_image_free(lkd_exec_image *img);
+
+/* Engine loader helper: put `o` into task t's fd table as a temporary CLOEXEC descriptor (the same open file
+ * description, not a new one). Returns the guest fd or -errno. The loader closes it when the load ends. */
+int lkd_fd_install_ref(lkd_task *t, struct lkd_fdobj *o);
+
+/* Engine loader helpers that need no guest descriptor (the fd table may be full to RLIMIT_NOFILE):
+ * read bytes of `o` at a byte offset (returns the count, 0 at EOF, or -errno), and map a range of `o`
+ * with the flags of mmap(2) (offset in bytes, page aligned; currently file mappings only). */
+int64_t lkd_fd_pread(struct lkd_fdobj *o, void *buf, size_t len, uint64_t off);
+int64_t lkd_mm_map_obj(lkd_task *t, struct lkd_fdobj *o, uint64_t addr, uint64_t len, int prot,
+                       uint32_t flags, uint64_t offset);
 
 /* ---- 9. ptrace -------------------------------------------------------------------------------- */
 

@@ -10,6 +10,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "fs_priv.h"
 
 uint32_t fs_swap_umask(lkd_task *t, uint32_t nu);
@@ -446,7 +447,12 @@ static int64_t do_utimens(lkd_task *t, int dirfd, uint64_t pg, const struct lx_t
 LKD_SYSCALL(utimensat)
 {
     struct lx_timespec ts[2];
-    if (LKD_ARGP(2) && lkd_user_read(LKD_ARGP(2), ts, sizeof ts) < 0) return -LX_EFAULT;
+    if (LKD_ARGP(2) && rq->ia32_nr) { /* utimensat 320 (old_timespec32[2]) and utimensat_time64 412 */
+        for (int i = 0; i < 2; i++) {
+            if (rq->ia32_nr == 320 ? lkd_ia32_read_ts32(LKD_ARGP(2) + 8u * i, &ts[i])
+                                   : lkd_read_ts64(LKD_ARGP(2) + 16u * i, &ts[i], 1)) return -LX_EFAULT;
+        }
+    } else if (LKD_ARGP(2) && lkd_user_read(LKD_ARGP(2), ts, sizeof ts) < 0) return -LX_EFAULT;
     return do_utimens(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2) ? ts : NULL, LKD_ARGI(3), 1);
 }
 

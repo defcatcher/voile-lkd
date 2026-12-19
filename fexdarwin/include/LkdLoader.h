@@ -19,6 +19,8 @@ struct LkdLoadRequest {
   uint64_t StackTop {};           // guest address of the top of the initial stack
   uint64_t Uid {1000}, Gid {1000};
   uint64_t HwCap {};              // AT_HWCAP (CPUID leaf 1 EDX on x86-64)
+  void* ExeObj {};                // lkd_fdobj of the executable from lkd_exec_image; null opens GuestPath
+  void* InterpObj {};             // lkd_fdobj of PT_INTERP from lkd_exec_image; null opens it by path
 };
 
 // Map the program (and its PT_INTERP) through LKD system calls and prepare the initial stack. Fills StartRip/StartRsp of

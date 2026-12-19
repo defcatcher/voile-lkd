@@ -146,7 +146,7 @@ static int64_t sock_ioctl(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg)
 {
     struct net_sock *sk = o->priv;
     int64_t ifr;
-    if (net_if_ioctl(cmd, arg, &ifr)) return ifr;   /* SIOCGIF*: any socket (dev_ioctl), ifaces.c */
+    if (net_if_ioctl(cmd, arg, &ifr, t->ia32_call != 0)) return ifr;   /* SIOCGIF*: any socket (dev_ioctl), ifaces.c */
     switch (cmd) {
     case LX_SIOCINQ: {
         int v = 0;

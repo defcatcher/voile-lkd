@@ -76,6 +76,10 @@ int fexdarwin_lkd_set_image_layout(lkd_task* t, uint64_t brk_start, uint64_t sta
   return 0;
 }
 
+void fexdarwin_lkd_set_32bit(lkd_task* t, int is32) {
+  if (t && t->proc) atomic_store(&t->proc->is_32bit, is32 ? 1 : 0);
+}
+
 // task module: layout of the new image (start_code, end_code, start_data, end_data, start_brk, start_stack, arg_start,
 // arg_end, env_start, env_end, entry) and a copy of the auxiliary vector.
 void fexdarwin_lkd_set_proc_layout(lkd_task* t, const uint64_t v[11], const void* auxv, size_t auxv_len) {

@@ -33,6 +33,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "net_priv.h"
 
 #define NIF_MAX 16
@@ -212,26 +213,33 @@ static const struct nif_addr *first_v4(const struct nif *f)
 }
 
 /* Returns 1 and *ret when cmd is an interface ioctl, 0 otherwise. */
-int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret)
+/* compat: struct compat_ifreq and compat_ifconf (32 and 8 bytes; get_user_ifreq, inet_gifconf). */
+int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret, int compat)
 {
+    const size_t ifr_size = compat ? sizeof(struct lkd_ia32_ifreq) : sizeof(struct lx_ifreq);
     if ((cmd & 0xff00) != 0x8900 || cmd < 0x8910 || cmd > 0x8960) return 0;
     struct nif v[NIF_MAX];
     if (cmd == LX_SIOCGIFCONF) {
         struct lx_ifconf ic;
-        if (lkd_user_read(arg, &ic, sizeof ic) < 0) { *ret = -LX_EFAULT; return 1; }
+        if (compat) {
+            struct lkd_ia32_ifconf c;
+            if (lkd_user_read(arg, &c, sizeof c) < 0) { *ret = -LX_EFAULT; return 1; }
+            ic.len = c.len;
+            ic.buf = c.buf;
+        } else if (lkd_user_read(arg, &ic, sizeof ic) < 0) { *ret = -LX_EFAULT; return 1; }
         int n = nif_snapshot(v, NIF_MAX), used = 0;
         for (int i = 0; i < n; i++) {
             for (int k = 0; k < v[i].naddr; k++) {
                 if (v[i].a[k].family != LX_AF_INET) continue;
                 if (ic.buf) {                                       /* inet_gifconf: stop when the next does not fit */
-                    if (used + (int)sizeof(struct lx_ifreq) > ic.len) goto done;
+                    if (used + (int)ifr_size > ic.len) goto done;
                     struct lx_ifreq r;
                     memset(&r, 0, sizeof r);
                     memcpy(r.name, v[i].name, 16);
                     sa_in(&r.u.sa, v[i].a[k].addr);
-                    if (lkd_user_write(ic.buf + (uint64_t)used, &r, sizeof r) < 0) { *ret = -LX_EFAULT; return 1; }
+                    if (lkd_user_write(ic.buf + (uint64_t)used, &r, ifr_size) < 0) { *ret = -LX_EFAULT; return 1; }
                 }
-                used += (int)sizeof(struct lx_ifreq);
+                used += (int)ifr_size;
             }
         }
     done:
@@ -240,13 +248,14 @@ int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret)
         return 1;
     }
     struct lx_ifreq r;
-    if (lkd_user_read(arg, &r, sizeof r) < 0) { *ret = -LX_EFAULT; return 1; }
+    memset(&r, 0, sizeof r);
+    if (lkd_user_read(arg, &r, ifr_size) < 0) { *ret = -LX_EFAULT; return 1; }
     r.name[15] = 0;
     int n = nif_snapshot(v, NIF_MAX);
     if (cmd == LX_SIOCGIFNAME) {
         if (r.u.ival < 1 || r.u.ival > n) { *ret = -LX_ENODEV; return 1; }
         memcpy(r.name, v[r.u.ival - 1].name, 16);
-        *ret = lkd_user_write(arg, &r, sizeof r) < 0 ? -LX_EFAULT : 0;
+        *ret = lkd_user_write(arg, &r, ifr_size) < 0 ? -LX_EFAULT : 0;
         return 1;
     }
     if (cmd != LX_SIOCGIFFLAGS && cmd != LX_SIOCGIFADDR && cmd != LX_SIOCGIFBRDADDR && cmd != LX_SIOCGIFNETMASK &&
@@ -289,7 +298,7 @@ int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret)
         *ret = -LX_EINVAL;
         return 1;
     }
-    *ret = lkd_user_write(arg, &r, sizeof r) < 0 ? -LX_EFAULT : 0;
+    *ret = lkd_user_write(arg, &r, ifr_size) < 0 ? -LX_EFAULT : 0;
     return 1;
 }
 

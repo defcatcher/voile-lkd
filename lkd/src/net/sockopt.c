@@ -20,6 +20,7 @@
 #include <netinet/tcp.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "net_priv.h"
 
 #define DARWIN_IPV6_DONTFRAG 62      /* netinet6/in6.h, named only under __APPLE_USE_RFC_3542 */
@@ -178,7 +179,10 @@ LKD_SYSCALL(getsockopt)
         case LX_SO_RCVTIMEO: case LX_SO_SNDTIMEO: case LX_SO_RCVTIMEO_NEW: case LX_SO_SNDTIMEO_NEW: {
             int64_t ns = (opt == LX_SO_RCVTIMEO || opt == LX_SO_RCVTIMEO_NEW) ? sk->rcvtimeo_ns : sk->sndtimeo_ns;
             int64_t tv[2] = { ns / 1000000000, (ns % 1000000000) / 1000 };
-            r = put_opt(optval, optlen, tv, sizeof tv, ulen);
+            if (rq->ia32_nr && (opt == LX_SO_RCVTIMEO || opt == LX_SO_SNDTIMEO)) {
+                int32_t tv32[2] = { (int32_t)tv[0], (int32_t)tv[1] };
+                r = put_opt(optval, optlen, tv32, sizeof tv32, ulen);
+            } else r = put_opt(optval, optlen, tv, sizeof tv, ulen);
             goto out;
         }
         case LX_SO_LINGER: {
@@ -240,11 +244,20 @@ out:
     return r;
 }
 
-static int64_t set_timeo(int64_t *dst, uint64_t optval, uint32_t optlen)
+/* old32: SO_RCVTIMEO_OLD/SO_SNDTIMEO_OLD of a compat call, a {s32, s32} timeval. */
+static int64_t set_timeo(int64_t *dst, uint64_t optval, uint32_t optlen, int old32)
 {
     int64_t tv[2];
-    if (optlen < sizeof tv) return -LX_EINVAL;
-    if (lkd_user_read(optval, tv, sizeof tv) < 0) return -LX_EFAULT;
+    if (old32) {
+        struct lx_timespec v;
+        if (optlen < 8) return -LX_EINVAL;
+        if (lkd_ia32_read_ts32(optval, &v) < 0) return -LX_EFAULT;
+        tv[0] = v.tv_sec;
+        tv[1] = v.tv_nsec;
+    } else {
+        if (optlen < sizeof tv) return -LX_EINVAL;
+        if (lkd_user_read(optval, tv, sizeof tv) < 0) return -LX_EFAULT;
+    }
     if (tv[1] < 0 || tv[1] >= 1000000) return -LX_EDOM;    /* sock_set_timeout */
     if (tv[0] < 0) { *dst = 0; return 0; }
     if (tv[0] == 0 && tv[1] == 0) { *dst = 0; return 0; }
@@ -294,12 +307,12 @@ LKD_SYSCALL(setsockopt)
             goto out;
         case LX_SO_RCVTIMEO: case LX_SO_RCVTIMEO_NEW:
             pthread_mutex_lock(&o->lock);
-            r = set_timeo(&sk->rcvtimeo_ns, optval, (uint32_t)optlen);
+            r = set_timeo(&sk->rcvtimeo_ns, optval, (uint32_t)optlen, rq->ia32_nr && opt == LX_SO_RCVTIMEO);
             pthread_mutex_unlock(&o->lock);
             goto out;
         case LX_SO_SNDTIMEO: case LX_SO_SNDTIMEO_NEW:
             pthread_mutex_lock(&o->lock);
-            r = set_timeo(&sk->sndtimeo_ns, optval, (uint32_t)optlen);
+            r = set_timeo(&sk->sndtimeo_ns, optval, (uint32_t)optlen, rq->ia32_nr && opt == LX_SO_SNDTIMEO);
             pthread_mutex_unlock(&o->lock);
             goto out;
         case LX_SO_PASSCRED:

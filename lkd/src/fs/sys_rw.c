@@ -9,6 +9,7 @@
 
 #include "fs_priv.h"
 #include "mm.h"
+#include "ia32_abi.h"
 
 #define LX_RWF_HIPRI 0x01u
 #define LX_RWF_DSYNC 0x02u
@@ -120,7 +121,7 @@ LKD_SYSCALL(pwrite64) { int64_t off = LKD_ARGL(3); return do_rw(t, LKD_ARGI(0), 
  * lengths must fit in ssize_t (-EINVAL), then each segment is transferred in turn and a short segment
  * ends the call (do_loop_readv_writev). A pipe receives the gathered data in one host write when the
  * total is at most the pipe capacity, so writes up to PIPE_BUF stay atomic. */
-static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, const int64_t *offp, uint32_t rwf, int is_write)
+static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, const int64_t *offp, uint32_t rwf, int is_write, int ia32)
 {
     if (iovcnt < 0 || iovcnt > LX_IOV_MAX) return -LX_EINVAL;
     if (rwf & ~LX_RWF_SUPPORTED) return -LX_EOPNOTSUPP;
@@ -136,7 +137,15 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
     if (iovcnt == 0) goto out;
     iov = malloc((size_t)iovcnt * sizeof *iov);
     if (!iov) { ret = -LX_ENOMEM; goto out; }
-    if (lkd_user_read(iov_gva, iov, (size_t)iovcnt * sizeof *iov) < 0) { ret = -LX_EFAULT; goto out; }
+    if (ia32) {
+        for (int64_t i = 0; i < iovcnt; i++) {
+            struct lkd_ia32_iovec v;
+            if (lkd_user_read(iov_gva + (uint64_t)i * sizeof v, &v, sizeof v) < 0) { ret = -LX_EFAULT; goto out; }
+            if ((int32_t)v.iov_len < 0) { ret = -LX_EINVAL; goto out; } /* compat_ssize_t */
+            iov[i].iov_base = v.iov_base;
+            iov[i].iov_len = v.iov_len;
+        }
+    } else if (lkd_user_read(iov_gva, iov, (size_t)iovcnt * sizeof *iov) < 0) { ret = -LX_EFAULT; goto out; }
     uint64_t total = 0;
     for (int64_t i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len > (uint64_t)INT64_MAX - total) { ret = -LX_EINVAL; goto out; }
@@ -195,20 +204,20 @@ out:
     return ret;
 }
 
-LKD_SYSCALL(readv) { return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), NULL, 0, 0); }
-LKD_SYSCALL(writev) { return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), NULL, 0, 1); }
+LKD_SYSCALL(readv) { return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), NULL, 0, 0, rq->ia32_nr != 0); }
+LKD_SYSCALL(writev) { return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), NULL, 0, 1, rq->ia32_nr != 0); }
 /* x86-64: pos_l carries the whole 64-bit offset (pos_from_hilo shifts pos_h out). */
-LKD_SYSCALL(preadv) { int64_t off = LKD_ARGL(3); if (off < 0) return -LX_EINVAL; return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), &off, 0, 0); }
-LKD_SYSCALL(pwritev) { int64_t off = LKD_ARGL(3); if (off < 0) return -LX_EINVAL; return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), &off, 0, 1); }
+LKD_SYSCALL(preadv) { int64_t off = LKD_ARGL(3); if (off < 0) return -LX_EINVAL; return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), &off, 0, 0, 0); }
+LKD_SYSCALL(pwritev) { int64_t off = LKD_ARGL(3); if (off < 0) return -LX_EINVAL; return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), &off, 0, 1, 0); }
 LKD_SYSCALL(preadv2)
 {
     int64_t off = LKD_ARGL(3);
-    return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), off == -1 ? NULL : &off, LKD_ARGUI(5), 0);
+    return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), off == -1 ? NULL : &off, LKD_ARGUI(5), 0, 0);
 }
 LKD_SYSCALL(pwritev2)
 {
     int64_t off = LKD_ARGL(3);
-    return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), off == -1 ? NULL : &off, LKD_ARGUI(5), 1);
+    return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), off == -1 ? NULL : &off, LKD_ARGUI(5), 1, 0);
 }
 
 LKD_SYSCALL(lseek)
@@ -367,7 +376,7 @@ LKD_SYSCALL(vmsplice)
     lkd_fdobj_put(o);
     if (!is_pipe) return -LX_EBADF;
     if (LKD_ARGUI(3) & ~0xfu) return -LX_EINVAL;
-    return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), NULL, (LKD_ARGUI(3) & LX_SPLICE_F_NONBLOCK) ? LX_RWF_NOWAIT : 0, wr);
+    return do_rwv(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGL(2), NULL, (LKD_ARGUI(3) & LX_SPLICE_F_NONBLOCK) ? LX_RWF_NOWAIT : 0, wr, 0);
 }
 
 void fs_register_rw(void)

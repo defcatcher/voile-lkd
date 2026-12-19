@@ -129,6 +129,22 @@ uint64_t vt_view_base(const mm_vma *v);
 int vt_view_same_object(const struct vt_view *e, const struct mm_backing *bk);
 void vt_views_clear(vtree *t);
 
+/* TASK_SIZE of a 32-bit task (IA32_PAGE_OFFSET), and the base of its top-down mmap area: mmap_base() leaves a
+ * stack gap of at least 128 MiB below TASK_SIZE. */
+#define LX_TASK32_LIMIT 0xFFFFE000ull
+#define LX_MMAP32_BASE (LX_TASK32_LIMIT - (128ull << 20))
+
+/* Nonzero when allocations of this call must stay below 4 GiB: MM_ADDR32_TASK for a 32-bit process, MM_ADDR32_CALL
+ * for an int $0x80 call of a 64-bit one. */
+#define MM_ADDR32_TASK 1
+#define MM_ADDR32_CALL 2
+static inline int mm_addr32(lkd_task *t)
+{
+    if (!t) return 0;
+    if (lkd_proc_is_32bit(t->proc)) return MM_ADDR32_TASK;
+    return t->ia32_call ? MM_ADDR32_CALL : 0;
+}
+
 /* ---- vma.c: AVL tree --------------------------------------------------------------------------- */
 void vt_init(vtree *t, uint64_t lo);
 void vt_insert(vtree *t, mm_vma *v);
@@ -326,7 +342,7 @@ int mm_host_conflict(lkd_mm *mm, uint64_t s, uint64_t e, int shared, uint32_t pr
                      const struct mm_backing *bk, uint64_t pgoff); /* I3, see mm.c */
 int mm_check_range_mm(lkd_mm *mm, uint64_t gva, uint64_t len, int need_write, int force);
 uint64_t mm_get_unmapped(lkd_mm *mm, uint64_t hint, uint64_t len, uint64_t pgoff, uint32_t lxflags,
-                         int hostshared, int filemap, int64_t *err);
+                         int hostshared, int filemap, int addr32, int64_t *err);
 int mm_temp_access(lkd_mm *mm, uint64_t s, uint64_t e, int write); /* host RW for [s,e) (caller restores) */
 void mm_vma_free(mm_vma *v);
 mm_vma *mm_vma_clone(const mm_vma *v);

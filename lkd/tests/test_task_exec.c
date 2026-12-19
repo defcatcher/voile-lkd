@@ -30,7 +30,7 @@ static int64_t sct(lkd_task *t, unsigned nr, uint64_t a0, uint64_t a1, uint64_t 
 }
 #define P(x) ((uint64_t)(uintptr_t)(x))
 
-static unsigned char elf_hdr[64];
+static unsigned char elf_hdr[120];
 static void make_elf(unsigned char *h, int cls, int data, int type, int mach)
 {
     memset(h, 0, 64);
@@ -352,10 +352,21 @@ int main(void)
     snprintf(D, sizeof D, "%s/lkd-task-exec-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(D)) { perror("mkdtemp"); return 1; }
     if (!realpath(D, RD)) snprintf(RD, sizeof RD, "%s", D);
+    memset(elf_hdr, 0, sizeof elf_hdr);
     make_elf(elf_hdr, 2, 1, 2, 62);
-    write_file("prog", elf_hdr, 64, 0755);
-    write_file("noexec", elf_hdr, 64, 0644);
-    write_file("xonly", elf_hdr, 64, 0111);
+    /* one PT_LOAD program header: a real ELF64 file, not just a header */
+    elf_hdr[32] = 64;            /* e_phoff */
+    elf_hdr[54] = 56;            /* e_phentsize */
+    elf_hdr[56] = 1;             /* e_phnum */
+    elf_hdr[64] = 1;             /* PT_LOAD */
+    elf_hdr[68] = 5;             /* PF_R | PF_X */
+    elf_hdr[74] = 0x40;          /* p_vaddr = 0x400000 */
+    elf_hdr[96] = 120;           /* p_filesz */
+    elf_hdr[104] = 120;          /* p_memsz */
+    elf_hdr[113] = 0x10;         /* p_align = 4096 */
+    write_file("prog", elf_hdr, sizeof elf_hdr, 0755);
+    write_file("noexec", elf_hdr, sizeof elf_hdr, 0644);
+    write_file("xonly", elf_hdr, sizeof elf_hdr, 0111);
     unsigned char h32[64];
     make_elf(h32, 1, 1, 2, 3);
     write_file("i386", h32, 64, 0755);

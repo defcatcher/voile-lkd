@@ -107,24 +107,40 @@ static int fs_rec_import(lkd_task *t, uint32_t fl, const void *data, size_t len,
     return rc;
 }
 
-static int64_t do_open(lkd_task *t, int dirfd, uint64_t path_gva, uint32_t fl, uint32_t mode)
+static int64_t do_open(lkd_task *t, int dirfd, uint64_t path_gva, uint32_t fl, uint32_t mode, int ia32)
 {
     char path[LX_PATH_MAX];
     int n = fs_get_path(path_gva, path);
     if (n < 0) return n;
     if (n == 0) return -LX_ENOENT;
+    /* generic_file_open: a 32-bit caller without O_LARGEFILE cannot open a file bigger than MAX_NON_LFS.
+     * Linux checks before O_TRUNC takes effect; an O_PATH open never reaches the check. */
+    int lfs_check = ia32 && !(fl & (LX_O_LARGEFILE | LX_O_PATH));
+    if (lfs_check && (fl & LX_O_TRUNC) && (fl & (LX_O_CREAT | LX_O_EXCL)) != (LX_O_CREAT | LX_O_EXCL)) {
+        struct lx_stat st;
+        if (lkd_vfs_stat(t, dirfd, path, (fl & LX_O_NOFOLLOW) ? LX_AT_SYMLINK_NOFOLLOW : 0, &st) == 0 &&
+            LX_S_ISREG(st.st_mode) && st.st_size > 0x7fffffffLL)
+            return -LX_EOVERFLOW;
+    }
     lkd_fdobj *o;
     int rc = lkd_vfs_open(t, dirfd, path, fl, mode, &o);
     if (rc < 0) return rc;
+    if (lfs_check) {
+        struct lx_stat st;
+        if (fs_obj_stat(t, o, &st) == 0 && LX_S_ISREG(st.st_mode) && st.st_size > 0x7fffffffLL) {
+            lkd_fdobj_put(o);
+            return -LX_EOVERFLOW;
+        }
+    }
     int fd = lkd_fd_alloc(t, o, 0, (fl & LX_O_CLOEXEC) != 0);
     lkd_fdobj_put(o);
     return fd;
 }
 
 /* open/openat ignore unknown flag bits (historical, fs/open.c build_open_flags masks them). */
-LKD_SYSCALL(open) { return do_open(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGUI(1) & LX_VALID_OPEN_FLAGS, LKD_ARGUI(2)); }
-LKD_SYSCALL(openat) { return do_open(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGUI(2) & LX_VALID_OPEN_FLAGS, LKD_ARGUI(3)); }
-LKD_SYSCALL(creat) { return do_open(t, LX_AT_FDCWD, LKD_ARGP(0), LX_O_CREAT | LX_O_WRONLY | LX_O_TRUNC, LKD_ARGUI(1)); }
+LKD_SYSCALL(open) { return do_open(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGUI(1) & LX_VALID_OPEN_FLAGS, LKD_ARGUI(2), rq->ia32_nr != 0); }
+LKD_SYSCALL(openat) { return do_open(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGUI(2) & LX_VALID_OPEN_FLAGS, LKD_ARGUI(3), rq->ia32_nr != 0); }
+LKD_SYSCALL(creat) { return do_open(t, LX_AT_FDCWD, LKD_ARGP(0), LX_O_CREAT | LX_O_WRONLY | LX_O_TRUNC, LKD_ARGUI(1), rq->ia32_nr != 0); }
 
 /* openat2(2): strict validation (include/uapi/linux/openat2.h). RESOLVE_* restrictions are applied
  * after resolution on the canonical path (see docs/status/fs.md for the exact coverage). */

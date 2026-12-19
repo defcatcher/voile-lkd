@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "net_priv.h"
 
 #define DEFAULT_POLLMASK (LX_POLLIN | LX_POLLOUT | LX_POLLRDNORM | LX_POLLWRNORM)
@@ -315,16 +316,24 @@ LKD_SYSCALL(poll)
 
 /* poll_select_finish: write the remaining time back (PT_TIMESPEC / PT_TIMEVAL), and turn
  * -ERESTARTNOHAND into -EINTR when the write-back fails. A zero timeout is not updated. */
-static int64_t finish_timeout(uint64_t gva, int64_t deadline, int is_timeval, int64_t ret)
+/* The remaining time is written back in the layout the timeout was read in. */
+enum { TMO_TS64, TMO_TV64, TMO_TS32, TMO_TV32 };
+
+static int64_t finish_timeout(uint64_t gva, int64_t deadline, int kind, int64_t ret)
 {
     if (!gva || deadline < 0) return ret;
     int64_t left = deadline - lkd_host_mono_ns();
     if (left < 0) left = 0;
     struct lx_timespec ts = { left / 1000000000, left % 1000000000 };
     int bad;
-    if (is_timeval) {
+    if (kind == TMO_TV64) {
         int64_t tv[2] = { ts.tv_sec, ts.tv_nsec / 1000 };
         bad = lkd_user_write(gva, tv, sizeof tv) < 0;
+    } else if (kind == TMO_TV32) {
+        struct lx_timespec us = { ts.tv_sec, ts.tv_nsec / 1000 };
+        bad = lkd_ia32_write_ts32(gva, &us) < 0;
+    } else if (kind == TMO_TS32) {
+        bad = lkd_ia32_write_ts32(gva, &ts) < 0;
     } else {
         bad = lkd_user_write(gva, &ts, sizeof ts) < 0;
     }
@@ -338,8 +347,9 @@ LKD_SYSCALL(ppoll)
     int64_t deadline = -1;
     uint64_t tsp = LKD_ARGP(2);
     int zero = 0;
+    int old32 = rq->ia32_nr == 309; /* ppoll with old_timespec32; 414 is ppoll_time64 */
     if (tsp) {
-        if (lkd_user_read(tsp, &ts, sizeof ts) < 0) return -LX_EFAULT;
+        if (old32 ? lkd_ia32_read_ts32(tsp, &ts) < 0 : lkd_read_ts64(tsp, &ts, rq->ia32_nr != 0) < 0) return -LX_EFAULT;
         if (!net_ts_valid(&ts)) return -LX_EINVAL;
         deadline = net_deadline_from_ts(&ts);
         zero = ts.tv_sec == 0 && ts.tv_nsec == 0;
@@ -348,7 +358,7 @@ LKD_SYSCALL(ppoll)
     int m = net_install_sigmask(t, LKD_ARGP(3), LKD_ARGU(4));
     if (m < 0) return m;
     int64_t r = do_poll(t, LKD_ARGP(0), LKD_ARGU(1), deadline);
-    if (!zero) r = finish_timeout(tsp, deadline, 0, r);
+    if (!zero) r = finish_timeout(tsp, deadline, old32 ? TMO_TS32 : TMO_TS64, r);
     net_finish_temp_mask(t, r);
     return r;
 }
@@ -357,13 +367,14 @@ LKD_SYSCALL(ppoll)
 
 #define FDS_BYTES(n) ((((n) + 63) / 64) * 8)
 
-/* core_sys_select + do_select: n is the highest fd + 1; sets are bitmaps of 64-bit words. */
-static int64_t do_select(lkd_task *t, int n, uint64_t inp, uint64_t outp, uint64_t exp, int64_t deadline)
+/* core_sys_select + do_select: n is the highest fd + 1; sets are bitmaps of longs (32-bit ones for a compat call:
+ * only the copied length differs, the bit of an fd is at the same place). */
+static int64_t do_select(lkd_task *t, int n, uint64_t inp, uint64_t outp, uint64_t exp, int64_t deadline, int compat)
 {
     if (n < 0) return -LX_EINVAL;
     unsigned lim = nofile_limit(t);
     if ((unsigned)n > lim) n = (int)lim; /* max_fds clamp: Linux uses the fdtable size */
-    size_t nb = FDS_BYTES((size_t)n);
+    size_t nb = compat ? (((size_t)n + 31) / 32) * 4 : FDS_BYTES((size_t)n);
     uint64_t *in = calloc(1, nb + 8), *out = calloc(1, nb + 8), *ex = calloc(1, nb + 8);
     uint64_t *rin = calloc(1, nb + 8), *rout = calloc(1, nb + 8), *rex = calloc(1, nb + 8);
     struct pent *pe = calloc((size_t)n + 1, sizeof *pe);
@@ -434,9 +445,15 @@ LKD_SYSCALL(select)
     uint64_t tvp = LKD_ARGP(4);
     int64_t deadline = -1;
     int zero = 0;
+    int compat = rq->ia32_nr != 0;
     if (tvp) {
         int64_t tv[2];
-        if (lkd_user_read(tvp, tv, sizeof tv) < 0) return -LX_EFAULT;
+        if (compat) { /* _newselect: old_timeval32 */
+            struct lx_timespec old;
+            if (lkd_ia32_read_ts32(tvp, &old) < 0) return -LX_EFAULT;
+            tv[0] = old.tv_sec;
+            tv[1] = old.tv_nsec;
+        } else if (lkd_user_read(tvp, tv, sizeof tv) < 0) return -LX_EFAULT;
         /* kern_select: poll_select_set_timeout rejects negative values and usec >= 1000000 */
         if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) return -LX_EINVAL;
         struct lx_timespec ts = { tv[0], tv[1] * 1000 };
@@ -444,8 +461,8 @@ LKD_SYSCALL(select)
         zero = tv[0] == 0 && tv[1] == 0;
         if (zero) deadline = 0;
     }
-    int64_t r = do_select(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2), LKD_ARGP(3), deadline);
-    if (!zero) r = finish_timeout(tvp, deadline, 1, r);
+    int64_t r = do_select(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2), LKD_ARGP(3), deadline, compat);
+    if (!zero) r = finish_timeout(tvp, deadline, compat ? TMO_TV32 : TMO_TV64, r);
     return r;
 }
 
@@ -454,9 +471,11 @@ LKD_SYSCALL(pselect6)
     uint64_t tsp = LKD_ARGP(4);
     int64_t deadline = -1;
     int zero = 0;
+    int compat = rq->ia32_nr != 0;
+    int old32 = rq->ia32_nr == 308; /* pselect6 with old_timespec32; 413 is pselect6_time64 */
     if (tsp) {
         struct lx_timespec ts;
-        if (lkd_user_read(tsp, &ts, sizeof ts) < 0) return -LX_EFAULT;
+        if (old32 ? lkd_ia32_read_ts32(tsp, &ts) < 0 : lkd_read_ts64(tsp, &ts, compat) < 0) return -LX_EFAULT;
         if (!net_ts_valid(&ts)) return -LX_EINVAL;
         deadline = net_deadline_from_ts(&ts);
         zero = ts.tv_sec == 0 && ts.tv_nsec == 0;
@@ -466,12 +485,17 @@ LKD_SYSCALL(pselect6)
     uint64_t sig = LKD_ARGP(5);
     if (sig) {
         uint64_t pair[2];
-        if (lkd_user_read(sig, pair, sizeof pair) < 0) return -LX_EFAULT;
+        if (compat) { /* struct compat_sigset_argpack */
+            uint32_t p32[2];
+            if (lkd_user_read(sig, p32, sizeof p32) < 0) return -LX_EFAULT;
+            pair[0] = p32[0];
+            pair[1] = p32[1];
+        } else if (lkd_user_read(sig, pair, sizeof pair) < 0) return -LX_EFAULT;
         int m = net_install_sigmask(t, pair[0], pair[1]);
         if (m < 0) return m;
     }
-    int64_t r = do_select(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2), LKD_ARGP(3), deadline);
-    if (!zero) r = finish_timeout(tsp, deadline, 0, r);
+    int64_t r = do_select(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGP(2), LKD_ARGP(3), deadline, compat);
+    if (!zero) r = finish_timeout(tsp, deadline, old32 ? TMO_TS32 : TMO_TS64, r);
     net_finish_temp_mask(t, r);
     return r;
 }

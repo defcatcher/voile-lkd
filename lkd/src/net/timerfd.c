@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ia32_abi.h"
 #include "net_priv.h"
 
 struct tfd {
@@ -216,13 +217,43 @@ static int64_t ts_ns(const struct lx_timespec *ts)
     return ts->tv_sec * 1000000000 + ts->tv_nsec;
 }
 
+/* int $0x80: settime 325 and gettime 326 take old_itimerspec32, 411 and 410 the 64-bit one. */
+static int read_its(uint64_t gva, struct lx_itimerspec *its, uint32_t ia32_nr)
+{
+    if (ia32_nr == 325) {
+        struct lkd_ia32_itimerspec c;
+        if (lkd_user_read(gva, &c, sizeof c) < 0) return -1;
+        its->it_interval.tv_sec = c.interval_sec;
+        its->it_interval.tv_nsec = c.interval_nsec;
+        its->it_value.tv_sec = c.value_sec;
+        its->it_value.tv_nsec = c.value_nsec;
+        return 0;
+    }
+    if (lkd_user_read(gva, its, sizeof *its) < 0) return -1;
+    if (ia32_nr) { /* get_itimerspec64 in a compat call */
+        its->it_interval.tv_nsec &= 0xffffffff;
+        its->it_value.tv_nsec &= 0xffffffff;
+    }
+    return 0;
+}
+
+static int write_its(uint64_t gva, const struct lx_itimerspec *its, uint32_t ia32_nr)
+{
+    if (ia32_nr == 325 || ia32_nr == 326) {
+        struct lkd_ia32_itimerspec c = { (int32_t)its->it_interval.tv_sec, (int32_t)its->it_interval.tv_nsec,
+                                         (int32_t)its->it_value.tv_sec, (int32_t)its->it_value.tv_nsec };
+        return lkd_user_write(gva, &c, sizeof c) < 0 ? -1 : 0;
+    }
+    return lkd_user_write(gva, its, sizeof *its) < 0 ? -1 : 0;
+}
+
 LKD_SYSCALL(timerfd_settime)
 {
     int fd = LKD_ARGI(0), flags = LKD_ARGI(1);
     uint64_t newp = LKD_ARGP(2), oldp = LKD_ARGP(3);
     if (flags & ~(LX_TFD_TIMER_ABSTIME | LX_TFD_TIMER_CANCEL_ON_SET)) return -LX_EINVAL;
     struct lx_itimerspec n;
-    if (lkd_user_read(newp, &n, sizeof n) < 0) return -LX_EFAULT;
+    if (read_its(newp, &n, rq->ia32_nr)) return -LX_EFAULT;
     if (!ts_ok(&n.it_value) || !ts_ok(&n.it_interval)) return -LX_EINVAL;
     lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
     if (!o) return -LX_EBADF;
@@ -250,7 +281,7 @@ LKD_SYSCALL(timerfd_settime)
     tfd_arm_host(d);
     pthread_mutex_unlock(&o->lock);
     lkd_fdobj_put(o);
-    if (oldp && lkd_user_write(oldp, &old, sizeof old) < 0) return -LX_EFAULT;
+    if (oldp && write_its(oldp, &old, rq->ia32_nr)) return -LX_EFAULT;
     return 0;
 }
 
@@ -265,7 +296,7 @@ LKD_SYSCALL(timerfd_gettime)
     put_its(d, net_clock_now(d->clk), &its);
     pthread_mutex_unlock(&o->lock);
     lkd_fdobj_put(o);
-    return lkd_user_write(LKD_ARGP(1), &its, sizeof its) < 0 ? -LX_EFAULT : 0;
+    return write_its(LKD_ARGP(1), &its, rq->ia32_nr) ? -LX_EFAULT : 0;
 }
 
 void net_register_timerfd(void)

@@ -113,9 +113,12 @@ int main(void)
     const char *tmp = getenv("TMPDIR");
     snprintf(D, sizeof D, "%s/lkd-task-bigwin-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(D)) { perror("mkdtemp"); return 1; }
-    unsigned char h[64];
+    unsigned char h[120];
     memset(h, 0, sizeof h);
     h[0] = 0x7f; h[1] = 'E'; h[2] = 'L'; h[3] = 'F'; h[4] = 2; h[5] = 1; h[6] = 1; h[16] = 2; h[18] = 62;
+    /* one PT_LOAD program header */
+    h[32] = 64; h[54] = 56; h[56] = 1; h[64] = 1; h[68] = 5; h[74] = 0x40;
+    h[96] = 120; h[104] = 120; h[113] = 0x10;
     char p[600];
     snprintf(p, sizeof p, "%s/true", D);
     int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0755);

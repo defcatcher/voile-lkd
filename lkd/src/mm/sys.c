@@ -104,6 +104,7 @@ static int64_t do_mmap(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t len, uin
                        struct lkd_fdobj *file, uint64_t off, const char *name, struct mm_inval *iv)
 {
     if (!len) return -LX_EINVAL;
+    int addr32 = mm_addr32(t);
     if (t && t->proc && (t->proc->personality & LKD_READ_IMPLIES_EXEC) && (prot & LX_PROT_READ)) prot |= LX_PROT_EXEC;
     if (flags & LX_MAP_FIXED_NOREPLACE) flags |= LX_MAP_FIXED;
     int fixed = (flags & LX_MAP_FIXED) != 0;
@@ -113,6 +114,11 @@ static int64_t do_mmap(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t len, uin
     }
     uint64_t alen = GP_ALIGN(len);
     if (!alen) return -LX_ENOMEM;
+    if (addr32) {
+        uint64_t top32 = mm_win.g_lo + LX_TASK32_LIMIT;
+        if (alen > LX_TASK32_LIMIT) return -LX_ENOMEM;
+        if (fixed && (addr < mm_win.g_lo || addr > top32 || alen > top32 - addr)) return -LX_ENOMEM;
+    }
     if ((off >> 12) + (alen >> 12) < (off >> 12)) return -LX_EOVERFLOW;
     if (mm_map_count_over(mm, 0)) return -LX_ENOMEM;   /* map_count > sysctl_max_map_count */
     uint32_t type = flags & LX_MAP_TYPE;
@@ -137,7 +143,7 @@ static int64_t do_mmap(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t len, uin
         if (addr & (GP - 1)) return -LX_EINVAL;
     } else {
         int64_t err;
-        addr = mm_get_unmapped(mm, addr, alen, off + (uint64_t)phase, flags, hostshared, file != NULL && !hostshared, &err);
+        addr = mm_get_unmapped(mm, addr, alen, off + (uint64_t)phase, flags, hostshared, file != NULL && !hostshared, addr32, &err);
         if (err) return err;
     }
     if (addr < mm_win.min_addr) return -LX_EPERM; /* security_mmap_addr: below vm.mmap_min_addr */
@@ -278,6 +284,23 @@ LKD_SYSCALL(mmap)
     return r;
 }
 
+/* Engine loader helper (public lkd.h): map a file object without a guest descriptor. */
+int64_t lkd_mm_map_obj(lkd_task *t, struct lkd_fdobj *o, uint64_t addr, uint64_t len, int prot,
+                       uint32_t flags, uint64_t offset)
+{
+    if (!t || !o) return -LX_EINVAL;
+    if (flags & LX_MAP_ANONYMOUS) return -LX_EINVAL;
+    if (offset & (GP - 1)) return -LX_EINVAL;
+    lkd_mm *mm = mm_of(t);
+    if (!mm) return -LX_ENOMEM;
+    struct mm_inval iv = { 0 };
+    mm_lock(mm);
+    int64_t r = do_mmap(t, mm, addr, len, (uint32_t)prot, flags, o, offset, NULL, &iv);
+    mm_unlock(mm);
+    mm_inval_flush(&iv);
+    return r;
+}
+
 /* ---- munmap ------------------------------------------------------------------------------------ */
 
 int lkd_mm_unmap(lkd_mm *mm, uint64_t addr, uint64_t len)
@@ -366,6 +389,10 @@ int64_t lkd_mm_brk(lkd_mm *mm, uint64_t brk)
         if ((brk - mm->start_brk) + data > rl) goto out; /* check_data_rlimit */
     }
     uint64_t newbrk = GP_ALIGN(brk), oldbrk = GP_ALIGN(mm->brk);
+    if (mm_addr32(t)) {
+        uint64_t top32 = mm_win.g_lo + LX_TASK32_LIMIT;
+        if (brk > top32 || newbrk > top32) goto out;
+    }
     if (oldbrk == newbrk) { mm->brk = brk; ret = (int64_t)brk; goto out; }
     struct mm_inval iv = { 0 };
     if (brk <= mm->brk) {

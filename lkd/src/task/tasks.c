@@ -129,6 +129,7 @@ struct lkd_proc *proc_new_from(lkd_task *parent, int32_t pid, uint64_t clone_fla
         p->cred = pp->cred;
         memcpy(p->rlimits, pp->rlimits, sizeof p->rlimits);
         p->personality = pp->personality;
+        atomic_store(&p->is_32bit, atomic_load(&pp->is_32bit));
         p->dumpable = pp->dumpable;
         p->no_new_privs = pp->no_new_privs;
         p->exe_path = pp->exe_path ? strdup(pp->exe_path) : NULL;

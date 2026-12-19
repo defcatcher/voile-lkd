@@ -39,6 +39,7 @@ struct GuestThread {
   uint64_t StartRsp {};
   uint64_t StartRax {};         // value of rax at thread start (0 for the child of a clone)
   uint64_t StartFsBase {};
+  bool Is32Bit {};              // this thread runs 32-bit code (CS = GUEST_USER32_CS)
   bool InSignalFrame {};
   bool SyscallSetsRip {};      // set by a system call that loads the guest RIP itself (rt_sigreturn)
   // LKD mode (FEXDARWIN_LKD=1)
@@ -61,6 +62,9 @@ struct GuestThread {
   uint64_t FaultErr {}, FaultTrapNo {}, FaultAddr {}; // sigcontext err/trapno/cr2 of the pending synchronous fault
   int FaultSignal {}; // the signal of that fault, 0 when none is pending
   bool PendingIa32Syscall {}; // an int $0x80 to serve at the kick safe point (Ia32Syscall.cpp)
+  uint32_t Ia32Sigreturn {};  // i386 sigreturn (119) or rt_sigreturn (173) while LKD runs it, else 0
+  bool HasCloneTls {};        // the i386 clone(CLONE_SETTLS) in progress gives its child this user_desc
+  uint32_t CloneTls[4] {};
   // Profile (FEXDARWIN_PROFILE): system calls of this thread, in all and per number. SysNr holds the counts of each
   // number, then their nanoseconds inside LKD; the thread allocates it on its first profiled call.
   std::atomic<uint64_t> SysCount {0}, SysNs {0};
@@ -98,6 +102,7 @@ struct Host {
 
   uint64_t StackTop {};
   uint64_t StackSize {};
+  uint32_t Ia32SigReturn {}; // sigreturn stubs of the 32-bit image, 0 when there is none (LkdLoader.cpp)
 };
 
 extern Host* G;
@@ -131,6 +136,15 @@ inline void LoadGuestCodeSegments(FEXCore::Core::CPUState& St, uint16_t Cs) {
   St.ss_cached = 0;
 }
 
+// Start state of a 32-bit Linux process: CS 0x23, SS = DS = ES 0x2b, FS = GS 0.
+inline void LoadGuest32StartSegments(FEXCore::Core::CPUState& St) {
+  LoadGuestCodeSegments(St, GUEST_USER32_CS);
+  St.ds_idx = St.es_idx = GUEST_USER_DS;
+  St.fs_idx = St.gs_idx = 0;
+  St.ds_cached = St.es_cached = 0;
+  St.fs_cached = St.gs_cached = 0;
+}
+
 // ---- thread management (GuestThread.cpp) ----
 // Creates the FEXCore thread state for a new guest thread. The caller fills StartRip/StartRsp/... then calls RunGuestThread
 // on the host thread that will execute it.
@@ -140,6 +154,8 @@ GuestThread* CreateGuestThread(GuestThread* Parent);
 void DestroyGuestThread(GuestThread* T);
 // Executes the guest thread on the calling host thread until the guest exits it. Never returns for the main thread.
 void RunGuestThread(GuestThread* T);
+// Ends a guest thread (exit/exit_group): releases its LKD task, unregisters it and exits the host thread or process.
+[[noreturn]] void EndGuestThread(GuestThread* T);
 void ForEachThread(void (*Fn)(GuestThread*, void*), void* Arg);
 // Terminate the whole process (exit_group semantics).
 [[noreturn]] void ExitProcess(int Code);
@@ -156,6 +172,17 @@ bool ServesIa32Syscall(const FEXCore::Core::CPUState& St);
 void HandleIa32Syscall(GuestThread* T);
 // Empties the thread's set_thread_area entries, as execve does (Ia32Syscall.cpp).
 void ClearIa32TlsEntries(GuestThread* T);
+
+// i386 signal frames (Ia32Signal.cpp): the bodies of ops->frame_build and ops->frame_restore for a handler registered
+// through int $0x80.
+struct lkd_delivery;
+struct lx_stack_t;
+int Ia32FrameBuild(GuestThread* T, const lkd_delivery* D);
+int Ia32FrameRestore(GuestThread* T, uint32_t Nr, uint64_t* SavedMask, lx_stack_t* SavedStack);
+// Installs T->CloneTls in T's TLS entries, as copy_thread does for CLONE_SETTLS (Ia32Syscall.cpp).
+void ApplyIa32CloneTls(GuestThread* T);
+void Ia32GetTls(GuestThread* T, struct lx_user_desc Out[3]);
+void Ia32SetTls(GuestThread* T, const struct lx_user_desc In[3]);
 
 // ---- tracing ----
 void TraceLog(const char* Fmt, ...) __attribute__((format(printf, 1, 2)));

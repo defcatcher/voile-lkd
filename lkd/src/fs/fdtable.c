@@ -182,6 +182,28 @@ int lkd_fd_alloc(lkd_task *t, lkd_fdobj *o, int min_fd, int cloexec)
     return fd;
 }
 
+/* Engine loader helper (public lkd.h): install an existing object as a temporary CLOEXEC descriptor. */
+int lkd_fd_install_ref(lkd_task *t, lkd_fdobj *o)
+{
+    return lkd_fd_alloc(t, o, 0, 1);
+}
+
+/* Engine loader helper (public lkd.h): read from an open object without a guest descriptor. */
+int64_t lkd_fd_pread(lkd_fdobj *o, void *buf, size_t len, uint64_t off)
+{
+    if (!o) return -LX_EINVAL;
+    if (o->host_fd < 0) return -LX_EBADF;
+    if (off > (uint64_t)INT64_MAX) return -LX_EINVAL;
+    for (;;) {
+        ssize_t r = pread(o->host_fd, buf, len, (off_t)off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return (int64_t)LKD_HOST_ERR();
+        }
+        return (int64_t)r;
+    }
+}
+
 /* dup2 target: fd must be below RLIMIT_NOFILE (-EBADF otherwise, fs/file.c do_dup2 / ksys_dup3). */
 int lkd_fd_install_at(lkd_task *t, int fd, lkd_fdobj *o, int cloexec)
 {

@@ -15,6 +15,8 @@
 #ifndef LKD_PT_PRIV_H
 #define LKD_PT_PRIV_H
 
+#include <lkd/ia32_siginfo.h>
+
 #include "famsvc.h"
 #include "lkd_internal.h"
 #include "ptrace.h"
@@ -25,7 +27,11 @@
 #define PT_XS_MAX 2048          /* largest XSAVE image kept per stop */
 #define PT_TASK_SIZE_MAX 0x00007ffffffff000ull
 #define PT_MAGIC 0x4c4b445054524331ull /* "LKDPTRC1" */
-#define PT_VERSION 1
+#define PT_VERSION 2
+#define PT32_REGS_WORDS 17      /* struct user_regs_struct32 */
+#define PT32_I387_BYTES 108     /* struct user_i387_ia32_struct */
+#define PT_TLS_MIN 12           /* GDT_ENTRY_TLS_MIN of a 64-bit kernel */
+#define PT_TLS_ENTRIES 3
 
 /* Kind of the stop in a slot. */
 enum { PK_NONE = 0, PK_SYS_ENTRY = 1, PK_SYS_EXIT = 2, PK_SIGNAL = 3, PK_EVENT = 4, PK_GROUP = 5 };
@@ -66,6 +72,9 @@ struct pt_slot {
     uint32_t mask_dirty;
     uint32_t xs_len;             /* bytes of the XSAVE image (multiple of 8) */
     int64_t sys_nr;              /* syscall in flight at the stop, -1 if none */
+    uint32_t compat;             /* the stop is inside an int $0x80 call or a 32-bit exec (TS_COMPAT) */
+    uint32_t tls_ok, tls_dirty;
+    struct lx_user_desc tls[PT_TLS_ENTRIES];
     lkd_regs regs;               /* register view of the stop (Linux pt_regs semantics) */
     uint8_t fx[512];
     uint8_t xs[PT_XS_MAX];
@@ -139,6 +148,8 @@ struct pt_resume {
     int step;
     int regs_changed;
     lkd_regs regs;
+    int tls_changed;
+    struct lx_user_desc tls[PT_TLS_ENTRIES];
     int si_changed;
     struct lx_siginfo si;
 };
@@ -160,6 +171,19 @@ uint64_t pt_get_debugreg(const struct pt_slot *s, unsigned n);
 int pt_set_debugreg(struct pt_slot *s, unsigned n, uint64_t val);
 uint32_t pt_mxcsr_mask(const uint8_t *fx);
 int pt_check_xstate(const uint8_t *cur, const uint8_t *img, size_t len);
+
+/* ---- compat.c: the i386 views; the slot is a stopped tracee and the table lock is held ------------- */
+
+int pt32_peekuser(const struct pt_slot *s, uint32_t addr, uint32_t *val);
+int pt32_pokeuser(struct pt_slot *s, uint32_t addr, uint32_t val);
+void pt32_get_gpregs(const struct pt_slot *s, uint32_t w[PT32_REGS_WORDS]);
+int pt32_set_gpregs(struct pt_slot *s, const uint32_t *w, unsigned n);
+void pt32_get_i387(const struct pt_slot *s, uint8_t env[PT32_I387_BYTES]);
+void pt32_set_i387(struct pt_slot *s, const uint8_t env[PT32_I387_BYTES]);
+int pt_get_thread_area(const struct pt_slot *s, int idx, struct lx_user_desc *out);
+int pt_set_thread_area(struct pt_slot *s, int idx, const struct lx_user_desc *d);
+int pt_set_tls_regset(struct pt_slot *s, const struct lx_user_desc *d, unsigned n);
+void pt_siginfo_from_ia32(const struct lkd_ia32_siginfo *in, struct lx_siginfo *out);
 
 /* ---- life.c --------------------------------------------------------------------------------------- */
 
